@@ -1,0 +1,64 @@
+================================================================================
+FICHA TÉCNICA Y METADATOS DEL MODELO ACTUAL DE INTELIGENCIA ARTIFICIAL
+================================================================================
+
+1. INFORMACIÓN GENERAL DEL ARCHIVO
+--------------------------------------------------------------------------------
+- Nombre completo del archivo: plant_health_yolo26n_v1.tflite
+- Extensión: .tflite
+- Ruta absoluta en desarrollo: C:/JardinInteligente/app/src/main/assets/models/plant_health_yolo26n_v1.tflite
+- Ruta relativa en el proyecto: app/src/main/assets/models/plant_health_yolo26n_v1.tflite
+- Ubicación en APK compilado: assets/models/plant_health_yolo26n_v1.tflite (sin compresión via noCompress += "tflite")
+- Tamaño en bytes: 6,192,971 bytes
+- Tamaño en megabytes: 5.906 MB (~5.91 MB)
+- Formato del modelo: TensorFlow Lite FlatBuffer
+- Versión del formato FlatBuffer: TFL3 (Schema Version 3)
+- Hash SHA-256: 87B8501B567E2548BE963C18BA1A0A26F1ACDFFFADE5FEBBCB74D0B9894F3989
+- Fecha de modificación: 2026-12-04T01:35:15.6609528-05:00
+- Método de carga: Mapeo directo en memoria (Memory Mapping) mediante FileInputStream / FileChannel.MapMode.READ_ONLY pasado a org.tensorflow.lite.Interpreter.
+
+2. ARQUITECTURA Y CARACTERÍSTICAS TÉCNICAS
+--------------------------------------------------------------------------------
+- Arquitectura: Red convolucional de clasificación YOLO (Ultralytics yolo26n / yolo11n-cls)
+- Framework de entrenamiento: PyTorch (torch.nn / ultralytics.nn.tasks.ClassificationModel)
+- Pipeline de exportación: PyTorch -> ONNX / TFLite exporter (Ultralytics)
+- Framework de inferencia en Android: Google LiteRT 1.0.1 (com.google.ai.edge.litert:litert) ejecutado mediante org.tensorflow.lite.Interpreter
+- Cantidad estimada de parámetros: 1,679,214 parámetros (~1.68 millones)
+- Cantidad de tensores en FlatBuffer: 272 tensores
+- Cuantización: Ninguna (Modelo no cuantizado en precisión Float32 completa)
+- Precisión numérica: FLOAT32 (247 tensores Float32, 0 tensores Int8/UInt8)
+- Número de entradas: 1 tensor de entrada
+- Número de salidas: 1 tensor de salida
+- Nombres de los tensores:
+  * Entrada (Índice 0): 'serving_default_args_0'
+  * Salida (Índice 271): 'serving_default_output_0_output'
+- Dimensiones de los tensores:
+  * Entrada: [1, 3, 224, 224] (Batch=1, Canales=3, Alto=224, Ancho=224) -> Formato Planar NCHW
+  * Salida: [1, 2] (Batch=1, Clases=2)
+- Parámetros de cuantización: Escala = 0.0, Zero-Point = 0 (Sin parámetros cuantizados)
+- Metadatos del modelo: Nodos de PyTorch/Ultralytics incrustados (Conv2d, SiLU, C2PSA, AdaptiveAvgPool2d, Linear).
+- Operadores principales: CONV_2D, DEPTHWISE_CONV_2D, ADD, MUL, SILU / LOGISTIC, RESHAPE, TRANSPOSE, MEAN / ADAPTIVE_AVG_POOL2D, FULLY_CONNECTED.
+- Compatibilidad de delegados:
+  * CPU: Totalmente compatible (4 hilos configurados en Interpreter.Options).
+  * GPU Delegate: Compatible con TFLite GPU Delegate.
+  * NNAPI / XNNPACK: Compatible.
+
+3. REQUISITOS DE ENTRADA
+--------------------------------------------------------------------------------
+- Ancho x Alto: 224 x 224 píxeles
+- Canales: 3 (RGB)
+- Orden de canales: RGB
+- Orden de dimensiones: NCHW (Planar: 1x3x224x224)
+- Tipo de dato: FLOAT32
+- Rango de valores: [0.0f, 1.0f]
+- Normalización: pixel / 255.0f
+- Método de redimensionado: Center Crop (recorte central a 224x224 tras escalado proporcional del lado menor).
+- Corrección de orientación: Ajustado por EXIF con ExifInterface en Android.
+
+4. CARACTERÍSTICAS DE SALIDA
+--------------------------------------------------------------------------------
+- Tipo de tarea: Clasificación binaria de imágenes de plantas
+- Salida: Array 1D de 2 valores flotantes [1, 2]
+- Función de activación final: Logits / Salidas brutas. Se aplica Softmax externamente en Postprocessor.kt si la suma difiere de 1.0.
+- Umbral de confianza mínimo: 0.70 (70%) en GameConfig.CONFIDENCE_THRESHOLD
+- Selección de clase: Argmax sobre probabilidades Softmax.

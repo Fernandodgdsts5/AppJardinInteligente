@@ -207,4 +207,21 @@
     <string name="pet_desc_reygeko">El reygeko es un vigilante sigiloso que protege el follaje cazando pequeños insectos en las hojas.</string>
     <string name="cd_torch_turn_on">Encender linterna</string>
     <string name="cd_torch_turn_off">Apagar linterna</string>
+    <string name="humidifier_label">Refrescar planta</string>
+    <string name="humidifier_syncing">Sincronizando…</string>
+    <string name="humidifier_adjusting">Ajustando humidificador…</string>
+    <string name="humidifier_unsynced">Sin sincronizar</string>
+    <string name="humidifier_off">Apagado</string>
+    <string name="humidifier_max">Frecuencia máxima</string>
+    <string name="humidifier_medium">Frecuencia media</string>
+    <string name="humidifier_low">Frecuencia baja</string>
+    <string name="humidifier_no_state">Estado desconocido</string>
+    <string name="humidifier_sync_hint">Sincroniza el humidificador para comenzar a utilizarlo</string>
+    <string name="humidifier_sync_action">Sincronizar</string>
+    <string name="humidifier_estimated">Estado estimado por el dispositivo.</string>
+    <string name="humidifier_sync_title">Sincronizar humidificador</string>
+    <string name="humidifier_sync_confirm_text">Comprueba que el humidificador esté apagado. Si está funcionando, utiliza su pulsador físico hasta apagarlo</string>
+    <string name="humidifier_confirm_off">Está apagado</string>
+    <string name="humidifier_send_failed">No se pudo enviar la orden al humidificador. Inténtalo de nuevo.</string>
+    <string name="humidifier_timeout">El humidificador no confirmó la orden. Inténtalo de nuevo.</string>
 </resources>

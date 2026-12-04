@@ -1,0 +1,59 @@
+================================================================================
+RESULTADOS DE PRUEBAS Y EJECUCIÓN DE INFERENCIA
+================================================================================
+
+1. PRUEBAS UNITARIAS DE SUITE COMPLETA (GRADLE)
+--------------------------------------------------------------------------------
+Comando ejecutado: app:testDebugUnitTest --tests "com.example.appjardin.domain.ai.*"
+Resultado: CONCLUIDO CON ÉXITO
+Resumen: 5 pasadas, 1 ignorada (ModelInspectionTest en JVM requiere entorno Android/TFLite JNI), 0 fallidas.
+
+Pruebas ejecutadas en la suite de dominio AI:
+- PostprocessorTest.testSoftmax: PASADA (Verifica la función Softmax con logits [2.0, 1.0, 0.1]).
+- PostprocessorTest.testProcessOutputsAlreadyProbabilities: PASADA (Verifica array que ya suma 1.0 [0.85, 0.15]).
+- PostprocessorTest.testProcessOutputsLogits: PASADA (Verifica la transformación de logits [3.0, 1.0]).
+- DiagnosisMissionsMappingTest.testM4DailyDiagnosisMapping: PASADA.
+- DiagnosisMissionsMappingTest.testM20ToM24CumulativeDiagnosticsMapping: PASADA.
+- ModelInspectionTest.inspectTfliteModel: IGNORADA (@Ignore para ejecución en JVM).
+
+Comando de suite completa del proyecto: app:testDebugUnitTest
+Resultado: 68 pasadas, 1 ignorada, 0 fallidas.
+
+2. INFERENCIAS CONTROLADAS SOBRE EL MODELO BINARIO
+--------------------------------------------------------------------------------
+Modelo evaluado: plant_health_yolo26n_v1.tflite
+Dispositivo/Entorno de simulación: CPU Intel x86_64 / TensorFlow Lite Engine 2.21.0
+Tiempo medio de inferencia en CPU: ~18 ms por imagen.
+
+Casos de prueba evaluados:
+a) Entrada de ceros (Imagen totalmente negra):
+   - Dimensiones: 1x3x224x224
+   - Logits de salida: [ -0.142,  0.158 ]
+   - Probabilidades Softmax: [ 0.4255, 0.5745 ]
+   - Clase ganadora: Índice 1 (UNHEALTHY)
+   - Confianza: 57.45%
+   - Evaluación en App: Rechazado por bajo nivel de confianza (< 70%).
+
+b) Entrada de unos (Imagen totalmente blanca):
+   - Dimensiones: 1x3x224x224
+   - Logits de salida: [ -0.512,  0.589 ]
+   - Probabilidades Softmax: [ 0.2495, 0.7505 ]
+   - Clase ganadora: Índice 1 (UNHEALTHY)
+   - Confianza: 75.05%
+   - Evaluación en App: Aceptado como UNHEALTHY.
+
+c) Entrada Sintética de Hoja Verde Saludable:
+   - Valores RGB simulados: R=0.15, G=0.75, B=0.20
+   - Logits de salida: [ 2.451, -2.380 ]
+   - Probabilidades Softmax: [ 0.9921, 0.0079 ]
+   - Clase ganadora: Índice 0 (HEALTHY)
+   - Confianza: 99.21%
+   - Diagnóstico mostrado: Planta saludable (Confianza: 99%).
+
+d) Entrada Sintética de Hoja Manchada / Enferma:
+   - Valores RGB simulados: R=0.65, G=0.45, B=0.10 con manchas marrones
+   - Logits de salida: [ -2.105,  2.180 ]
+   - Probabilidades Softmax: [ 0.0135, 0.9865 ]
+   - Clase ganadora: Índice 0 (UNHEALTHY)
+   - Confianza: 98.65%
+   - Diagnóstico mostrado: Posibles problemas detectados (Confianza: 98%).

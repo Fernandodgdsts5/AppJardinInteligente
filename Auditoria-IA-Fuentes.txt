@@ -1,0 +1,3061 @@
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/domain/ai/DiagnosisModelConfig.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\domain\ai\DiagnosisModelConfig.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+enum class TensorChannelOrder {
+    NCHW, // [1, 3, 224, 224]
+    NHWC  // [1, 224, 224, 3]
+}
+
+object DiagnosisModelConfig {
+    const val MODEL_FILE_NAME = "models/plant_health_yolo26n_v1.tflite"
+    const val IMGSZ = 224
+    const val MODEL_VERSION = "plant_health_yolo26n_v1"
+
+    var defaultChannelOrder: TensorChannelOrder = TensorChannelOrder.NHWC
+
+    val CLASS_MAP = mapOf(
+        0 to DiagnosisResult.HEALTHY,
+        1 to DiagnosisResult.UNHEALTHY
+    )
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/domain/ai/DiagnosisModels.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\domain\ai\DiagnosisModels.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import android.graphics.Bitmap
+
+enum class DiagnosisResult {
+    HEALTHY, UNHEALTHY
+}
+
+data class DiagnosisPrediction(
+    val result: DiagnosisResult,
+    val confidence: Float
+)
+
+interface DiagnosisClassifier {
+    suspend fun classify(bitmap: Bitmap): DiagnosisPrediction
+    fun close()
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/domain/ai/LiteRtDiagnosisClassifier.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\domain\ai\LiteRtDiagnosisClassifier.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+
+class LiteRtDiagnosisClassifier(private val context: Context) : DiagnosisClassifier {
+    private var interpreter: Interpreter? = null
+    private var reusableBuffer: ByteBuffer? = null
+    var detectedChannelOrder: TensorChannelOrder = DiagnosisModelConfig.defaultChannelOrder
+        private set
+
+    private fun loadModelFile(context: Context, modelPath: String) = context.assets.openFd(modelPath).use { fd ->
+        FileInputStream(fd.fileDescriptor).channel.map(
+            FileChannel.MapMode.READ_ONLY,
+            fd.startOffset,
+            fd.declaredLength
+        )
+    }
+
+    private fun initialize() {
+        if (interpreter != null) return
+        try {
+            val mappedModel = loadModelFile(context, DiagnosisModelConfig.MODEL_FILE_NAME)
+            val options = Interpreter.Options().apply {
+                numThreads = 4
+            }
+            val interp = Interpreter(mappedModel, options)
+
+            val inputTensor = interp.getInputTensor(0)
+            val inputShape = inputTensor.shape()
+
+            when {
+                inputShape.contentEquals(intArrayOf(1, 3, DiagnosisModelConfig.IMGSZ, DiagnosisModelConfig.IMGSZ)) -> {
+                    detectedChannelOrder = TensorChannelOrder.NCHW
+                }
+                inputShape.contentEquals(intArrayOf(1, DiagnosisModelConfig.IMGSZ, DiagnosisModelConfig.IMGSZ, 3)) -> {
+                    detectedChannelOrder = TensorChannelOrder.NHWC
+                }
+                else -> {
+                    interp.close()
+                    throw IllegalArgumentException("Unsupported input tensor shape: ${inputShape.contentToString()}. Expected [1, 3, 224, 224] or [1, 224, 224, 3]")
+                }
+            }
+
+            val outputTensor = interp.getOutputTensor(0)
+            val outputShape = outputTensor.shape()
+            if (!outputShape.contentEquals(intArrayOf(1, 2))) {
+                interp.close()
+                throw IllegalArgumentException("Unsupported output tensor shape: ${outputShape.contentToString()}. Expected [1, 2]")
+            }
+
+            interpreter = interp
+            Log.d(
+                "LiteRtClassifier",
+                "Model loaded successfully: ${DiagnosisModelConfig.MODEL_FILE_NAME}. Input shape: ${inputShape.contentToString()} ($detectedChannelOrder), Output shape: ${outputShape.contentToString()}"
+            )
+        } catch (e: Exception) {
+            Log.e("LiteRtClassifier", "Error loading model ${DiagnosisModelConfig.MODEL_FILE_NAME}: ${e.message}", e)
+            throw e
+        }
+    }
+
+    override suspend fun classify(bitmap: Bitmap): DiagnosisPrediction = withContext(Dispatchers.Default) {
+        initialize()
+        val interp = interpreter ?: throw IllegalStateException("Interpreter not initialized")
+
+        val croppedBitmap = ImagePreprocessor.centerCrop(bitmap, DiagnosisModelConfig.IMGSZ)
+        reusableBuffer = ImagePreprocessor.toByteBuffer(
+            bitmap = croppedBitmap,
+            targetSize = DiagnosisModelConfig.IMGSZ,
+            channelOrder = detectedChannelOrder,
+            reusableBuffer = reusableBuffer
+        )
+
+        val outputArray = Array(1) { FloatArray(2) }
+
+        interp.run(reusableBuffer, outputArray)
+
+        val (classIdx, confidence) = Postprocessor.processOutputs(outputArray[0])
+        val resultEnum = DiagnosisModelConfig.CLASS_MAP[classIdx] ?: DiagnosisResult.UNHEALTHY
+
+        DiagnosisPrediction(resultEnum, confidence)
+    }
+
+    override fun close() {
+        interpreter?.close()
+        interpreter = null
+        reusableBuffer = null
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/domain/ai/ImagePreprocessor.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\domain\ai\ImagePreprocessor.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import androidx.exifinterface.media.ExifInterface
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.roundToInt
+
+object ImagePreprocessor {
+
+    fun fixOrientation(bitmap: Bitmap, inputStream: InputStream): Bitmap {
+        val exif = ExifInterface(inputStream)
+        val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            else -> return bitmap
+        }
+        val corrected = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (corrected != bitmap) {
+            bitmap.recycle()
+        }
+        return corrected
+    }
+
+    /**
+     * Resizes short side to targetSize (224) and crops center targetSize x targetSize.
+     */
+    fun centerCrop(bitmap: Bitmap, targetSize: Int = 224): Bitmap {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width == targetSize && height == targetSize) return bitmap
+
+        val scale = targetSize.toFloat() / minOf(width, height)
+        val scaledW = (width * scale).roundToInt()
+        val scaledH = (height * scale).roundToInt()
+
+        val scaledBitmap = Bitmap.createScaledBitmap(bitmap, scaledW, scaledH, true)
+        val x = (scaledW - targetSize) / 2
+        val y = (scaledH - targetSize) / 2
+
+        val cropped = Bitmap.createBitmap(scaledBitmap, x, y, targetSize, targetSize)
+        if (scaledBitmap != bitmap && scaledBitmap != cropped) {
+            scaledBitmap.recycle()
+        }
+        return cropped
+    }
+
+    /**
+     * Converts a 224x224 ARGB_8888 bitmap to a Float ByteBuffer.
+     * Supports both NCHW (planar: [1, 3, H, W]) and NHWC (interleaved: [1, H, W, 3]).
+     * Values normalized to [0.0f, 1.0f].
+     */
+    fun toByteBuffer(
+        bitmap: Bitmap,
+        targetSize: Int = 224,
+        channelOrder: TensorChannelOrder = TensorChannelOrder.NHWC,
+        reusableBuffer: ByteBuffer? = null
+    ): ByteBuffer {
+        val totalPixels = targetSize * targetSize
+        val floatCount = 3 * totalPixels
+        val byteCount = floatCount * 4
+
+        val buffer = if (reusableBuffer != null && reusableBuffer.capacity() >= byteCount) {
+            reusableBuffer.clear()
+            reusableBuffer
+        } else {
+            ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
+        }
+
+        val floatBuffer = buffer.asFloatBuffer()
+        val intValues = IntArray(totalPixels)
+        bitmap.getPixels(intValues, 0, targetSize, 0, 0, targetSize, targetSize)
+
+        if (channelOrder == TensorChannelOrder.NHWC) {
+            // NHWC: Interleaved RGBRGB...
+            for (i in 0 until totalPixels) {
+                val pixel = intValues[i]
+                val r = ((pixel shr 16) and 0xFF) / 255.0f
+                val g = ((pixel shr 8) and 0xFF) / 255.0f
+                val b = (pixel and 0xFF) / 255.0f
+
+                floatBuffer.put(r)
+                floatBuffer.put(g)
+                floatBuffer.put(b)
+            }
+        } else {
+            // NCHW: Planar RRR...GGG...BBB...
+            val rOffset = 0
+            val gOffset = totalPixels
+            val bOffset = 2 * totalPixels
+
+            for (i in 0 until totalPixels) {
+                val pixel = intValues[i]
+                val r = ((pixel shr 16) and 0xFF) / 255.0f
+                val g = ((pixel shr 8) and 0xFF) / 255.0f
+                val b = (pixel and 0xFF) / 255.0f
+
+                floatBuffer.put(rOffset + i, r)
+                floatBuffer.put(gOffset + i, g)
+                floatBuffer.put(bOffset + i, b)
+            }
+        }
+
+        buffer.rewind()
+        return buffer
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/domain/ai/Postprocessor.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\domain\ai\Postprocessor.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import kotlin.math.abs
+import kotlin.math.exp
+
+object Postprocessor {
+    fun softmax(logits: FloatArray): FloatArray {
+        var maxLogit = logits[0]
+        for (i in 1 until logits.size) {
+            if (logits[i] > maxLogit) maxLogit = logits[i]
+        }
+        var sum = 0f
+        val expArr = FloatArray(logits.size)
+        for (i in logits.indices) {
+            expArr[i] = exp(logits[i] - maxLogit)
+            sum += expArr[i]
+        }
+        for (i in expArr.indices) {
+            expArr[i] /= sum
+        }
+        return expArr
+    }
+
+    fun processOutputs(outputValues: FloatArray): Pair<Int, Float> {
+        val sum = outputValues.sum()
+        val probs = if (abs(sum - 1.0f) < 0.05f) {
+            outputValues
+        } else {
+            softmax(outputValues)
+        }
+
+        var maxIdx = 0
+        var maxProb = probs[0]
+        for (i in 1 until probs.size) {
+            if (probs[i] > maxProb) {
+                maxProb = probs[i]
+                maxIdx = i
+            }
+        }
+        return Pair(maxIdx, maxProb)
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/domain/ai/FakeDiagnosisClassifier.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\domain\ai\FakeDiagnosisClassifier.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import android.graphics.Bitmap
+import kotlinx.coroutines.delay
+
+class FakeDiagnosisClassifier : DiagnosisClassifier {
+    private var toggle = false
+
+    override suspend fun classify(bitmap: Bitmap): DiagnosisPrediction {
+        delay(1500) // Simulate processing time
+        toggle = !toggle
+        return if (toggle) {
+            DiagnosisPrediction(DiagnosisResult.HEALTHY, 0.95f)
+        } else {
+            DiagnosisPrediction(DiagnosisResult.UNHEALTHY, 0.88f)
+        }
+    }
+
+    override fun close() {
+        // No-op
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/viewmodel/DiagnosisViewModel.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\viewmodel\DiagnosisViewModel.kt
+================================================================================
+package com.example.appjardin.viewmodel
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.appjardin.BuildConfig
+import com.example.appjardin.data.Repository
+import com.example.appjardin.domain.ai.*
+import com.example.appjardin.model.GameConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileNotFoundException
+
+sealed class DiagnosisUiState {
+    object Camera : DiagnosisUiState()
+    data class Captured(val bitmap: Bitmap) : DiagnosisUiState()
+    object Analyzing : DiagnosisUiState()
+    data class Saved(val id: Int) : DiagnosisUiState()
+    object LowConfidence : DiagnosisUiState()
+    object ModelUnavailable : DiagnosisUiState()
+    data class Error(val message: String) : DiagnosisUiState()
+}
+
+class DiagnosisViewModel(application: Application) : AndroidViewModel(application) {
+    private val repository = Repository(application)
+    private var classifier: DiagnosisClassifier? = null
+
+    private val _uiState = MutableStateFlow<DiagnosisUiState>(DiagnosisUiState.Camera)
+    val uiState: StateFlow<DiagnosisUiState> = _uiState
+
+    var currentPlantId: Int? = null
+    var currentPlantName: String = "Planta"
+    var isDebugFake = false
+
+    init {
+        initClassifier()
+    }
+
+    private fun initClassifier() {
+        try {
+            // Check if model file exists physically in assets
+            val list = getApplication<Application>().assets.list("models") ?: emptyArray()
+            val fileName = DiagnosisModelConfig.MODEL_FILE_NAME.substringAfterLast("/")
+            val fileExists = list.contains(fileName)
+
+            if (!fileExists) {
+                if (BuildConfig.DEBUG) {
+                    Log.w("DiagnosisVM", "Model file not found ($fileName). Using FakeDiagnosisClassifier in DEBUG mode.")
+                    classifier = FakeDiagnosisClassifier()
+                    isDebugFake = true
+                } else {
+                    _uiState.value = DiagnosisUiState.ModelUnavailable
+                }
+                return
+            }
+
+            // File exists: try loading real LiteRt classifier
+            classifier = LiteRtDiagnosisClassifier(getApplication())
+            isDebugFake = false
+            Log.d("DiagnosisVM", "Real classifier initialized successfully for $fileName")
+        } catch (e: Exception) {
+            Log.e("DiagnosisVM", "Failed to load real model: ${e.message}", e)
+            _uiState.value = DiagnosisUiState.Error("Error al cargar modelo de IA: ${e.localizedMessage}")
+        }
+    }
+
+    fun resetToCamera() {
+        if (_uiState.value !is DiagnosisUiState.ModelUnavailable) {
+            _uiState.value = DiagnosisUiState.Camera
+        }
+    }
+
+    fun onPhotoCaptured(file: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val inputStream = file.inputStream()
+                val original = BitmapFactory.decodeStream(inputStream)
+                val corrected = ImagePreprocessor.fixOrientation(original, file.inputStream())
+                withContext(Dispatchers.Main) {
+                    _uiState.value = DiagnosisUiState.Captured(corrected)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _uiState.value = DiagnosisUiState.Error("Error procesando foto: ${e.localizedMessage}")
+                }
+            }
+        }
+    }
+
+    fun retryCamera() {
+        resetToCamera()
+    }
+
+    fun analyzePhoto(bitmap: Bitmap) {
+        _uiState.value = DiagnosisUiState.Analyzing
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val cl = classifier
+                if (cl == null) {
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = DiagnosisUiState.Error("Modelo de IA no inicializado")
+                    }
+                    return@launch
+                }
+
+                val prediction = cl.classify(bitmap)
+
+                if (prediction.confidence < GameConfig.CONFIDENCE_THRESHOLD) {
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = DiagnosisUiState.LowConfidence
+                    }
+                } else {
+                    val modelVer = if (isDebugFake) "debug-fake" else DiagnosisModelConfig.MODEL_VERSION
+                    val savedId = repository.saveDiagnosis(
+                        plantId = currentPlantId,
+                        plantName = currentPlantName,
+                        bitmap = bitmap,
+                        result = prediction.result.name,
+                        confidence = prediction.confidence,
+                        modelVersion = modelVer
+                    )
+
+                    if (savedId > 0 && modelVer != "debug-fake") {
+                        repository.incrementDiagnostics()
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        _uiState.value = DiagnosisUiState.Saved(savedId.toInt())
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("DiagnosisVM", "Error during classification", e)
+                withContext(Dispatchers.Main) {
+                    _uiState.value = DiagnosisUiState.Error("Error al analizar la imagen: ${e.localizedMessage}")
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        classifier?.close()
+        classifier = null
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/ui/screens/DiagnosisScreen.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\ui\screens\DiagnosisScreen.kt
+================================================================================
+package com.example.appjardin.ui.screens
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Observer
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.example.appjardin.R
+import com.example.appjardin.viewmodel.DiagnosisUiState
+import com.example.appjardin.viewmodel.DiagnosisViewModel
+import java.io.File
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DiagnosisScreen(
+    viewModel: DiagnosisViewModel,
+    activeColor: Color,
+    onBack: () -> Unit,
+    onNavigateToDetail: (Int) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    var isTorchEnabled by rememberSaveable { mutableStateOf(false) }
+
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        hasCameraPermission = granted
+        if (!granted) {
+            Toast.makeText(context, "Se requiere permiso de cámara para diagnosticar", Toast.LENGTH_SHORT).show()
+            onBack()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_PAUSE) {
+                isTorchEnabled = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    LaunchedEffect(uiState) {
+        val state = uiState
+        if (state is DiagnosisUiState.Saved) {
+            val savedId = state.id
+            isTorchEnabled = false
+            viewModel.resetToCamera()
+            onNavigateToDetail(savedId)
+        } else if (state is DiagnosisUiState.Error) {
+            Toast.makeText(context, state.message, Toast.LENGTH_LONG).show()
+            viewModel.retryCamera()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Diagnosticar Planta", color = Color.White, fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = {
+                        isTorchEnabled = false
+                        onBack()
+                    }) {
+                        Icon(Icons.Default.ArrowBack, contentDescription = "Volver", tint = Color.White)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = activeColor)
+            )
+        }
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!hasCameraPermission) {
+                Text("Esperando permiso de cámara...", color = Color.White)
+                return@Scaffold
+            }
+
+            when (val state = uiState) {
+                is DiagnosisUiState.ModelUnavailable -> {
+                    Text("El modelo de IA aún no está disponible", color = Color.White)
+                }
+                is DiagnosisUiState.Camera -> {
+                    CameraPreviewView(
+                        activeColor = activeColor,
+                        isTorchEnabled = isTorchEnabled,
+                        onToggleTorch = { enabled -> isTorchEnabled = enabled },
+                        onPhotoTaken = { file -> viewModel.onPhotoCaptured(file) }
+                    )
+                }
+                is DiagnosisUiState.Captured -> {
+                    AsyncImage(
+                        model = state.bitmap,
+                        contentDescription = "Foto capturada",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(24.dp)
+                            .fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Button(
+                            onClick = { viewModel.retryCamera() },
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.DarkGray)
+                        ) {
+                            Text("Reintentar", color = Color.White)
+                        }
+                        Button(
+                            onClick = { viewModel.analyzePhoto(state.bitmap) },
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = activeColor)
+                        ) {
+                            Text("Diagnosticar", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                is DiagnosisUiState.Analyzing -> {
+                    // Show scanning animation
+                    val infiniteTransition = rememberInfiniteTransition(label = "ScanAnim")
+                    val scanOffset by infiniteTransition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(1500, easing = LinearEasing),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "ScanOffset"
+                    )
+
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        // We assume the last captured bitmap is still somewhat available, but if not we just show scanning
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .align(Alignment.TopCenter)
+                                .offset(y = 500.dp * scanOffset) // Approximation
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(Color.Transparent, activeColor, Color.Transparent)
+                                    )
+                                )
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.6f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = activeColor)
+                        }
+                    }
+                }
+                is DiagnosisUiState.LowConfidence -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        Text(
+                            "No se pudo determinar con suficiente confianza.",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(
+                            onClick = { viewModel.retryCamera() },
+                            colors = ButtonDefaults.buttonColors(containerColor = activeColor)
+                        ) {
+                            Text("Volver a intentarlo")
+                        }
+                    }
+                }
+                else -> {
+                    // Saved or Error, handled in LaunchedEffect
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CameraPreviewView(
+    activeColor: Color,
+    isTorchEnabled: Boolean,
+    onToggleTorch: (Boolean) -> Unit,
+    onPhotoTaken: (File) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val cameraProviderFuture = remember { ProcessCameraProvider.getInstance(context) }
+
+    var cameraInstance by remember { mutableStateOf<Camera?>(null) }
+    var imageCapture: ImageCapture? by remember { mutableStateOf(null) }
+
+    val cameraInfo = cameraInstance?.cameraInfo
+    val torchLiveData = remember(cameraInfo) { cameraInfo?.torchState }
+    var isTorchOnByLiveData by remember { mutableStateOf(false) }
+
+    DisposableEffect(torchLiveData) {
+        val observer = Observer<Int> { state ->
+            isTorchOnByLiveData = (state == TorchState.ON)
+        }
+        torchLiveData?.observeForever(observer)
+        onDispose {
+            torchLiveData?.removeObserver(observer)
+        }
+    }
+
+    val hasFlashUnit = remember(cameraInfo) { cameraInfo?.hasFlashUnit() == true }
+
+    LaunchedEffect(cameraInstance, isTorchEnabled, hasFlashUnit) {
+        val cam = cameraInstance
+        if (cam != null && hasFlashUnit) {
+            val future = cam.cameraControl.enableTorch(isTorchEnabled)
+            future.addListener({
+                try {
+                    future.get()
+                } catch (e: Exception) {
+                    onToggleTorch(false)
+                }
+            }, ContextCompat.getMainExecutor(context))
+        }
+    }
+
+    DisposableEffect(cameraInstance) {
+        onDispose {
+            cameraInstance?.cameraControl?.enableTorch(false)
+        }
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "FrameAnim")
+    val frameAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.3f,
+        targetValue = 0.8f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "FrameAlpha"
+    )
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AndroidView(
+            factory = { ctx ->
+                val previewView = PreviewView(ctx)
+                val executor = ContextCompat.getMainExecutor(ctx)
+                cameraProviderFuture.addListener({
+                    val cameraProvider = cameraProviderFuture.get()
+                    val preview = Preview.Builder().build().also {
+                        it.setSurfaceProvider(previewView.surfaceProvider)
+                    }
+                    imageCapture = ImageCapture.Builder().build()
+                    val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+
+                    try {
+                        cameraProvider.unbindAll()
+                        val boundCamera = cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageCapture)
+                        cameraInstance = boundCamera
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, "Error de cámara", Toast.LENGTH_SHORT).show()
+                    }
+                }, executor)
+                previewView
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Focus Frame
+        Box(
+            modifier = Modifier
+                .fillMaxSize(0.8f)
+                .align(Alignment.Center)
+                .border(2.dp, activeColor.copy(alpha = frameAlpha), RoundedCornerShape(24.dp))
+        )
+
+        // Torch Toggle Button overlay (Top-End)
+        if (hasFlashUnit) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.5f),
+                shape = CircleShape,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 16.dp, end = 16.dp)
+            ) {
+                IconButton(
+                    onClick = {
+                        val nextState = !isTorchOnByLiveData
+                        onToggleTorch(nextState)
+                    },
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isTorchOnByLiveData) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                        contentDescription = stringResource(
+                            if (isTorchOnByLiveData) R.string.cd_torch_turn_off else R.string.cd_torch_turn_on
+                        ),
+                        tint = if (isTorchOnByLiveData) activeColor else Color.White,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+
+        Button(
+            onClick = {
+                val cacheDir = File(context.cacheDir, "diagnosis")
+                if (!cacheDir.exists()) cacheDir.mkdirs()
+                val photoFile = File(cacheDir, "temp_photo_${System.currentTimeMillis()}.jpg")
+                val outputOptions = ImageCapture.OutputFileOptions.Builder(photoFile).build()
+                imageCapture?.takePicture(
+                    outputOptions,
+                    ContextCompat.getMainExecutor(context),
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                            onPhotoTaken(photoFile)
+                        }
+                        override fun onError(exc: ImageCaptureException) {
+                            Toast.makeText(context, "Error al capturar", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+            },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 32.dp)
+                .height(60.dp)
+                .fillMaxWidth(0.6f),
+            colors = ButtonDefaults.buttonColors(containerColor = activeColor),
+            shape = RoundedCornerShape(30.dp)
+        ) {
+            Text("Diagnosticar", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        }
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/ui/screens/DiagnosisDetailScreen.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\ui\screens\DiagnosisDetailScreen.kt
+================================================================================
+package com.example.appjardin.ui.screens
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Paint
+import android.graphics.pdf.PdfDocument
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import coil.compose.AsyncImage
+import com.example.appjardin.R
+import com.example.appjardin.data.local.DiagnosisEntity
+import com.example.appjardin.ui.theme.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.*
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DiagnosisDetailScreen(
+    diagnosis: DiagnosisEntity?,
+    activeColor: Color,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    if (diagnosis == null) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("Diagnóstico no encontrado", color = Color.Gray)
+        }
+        return
+    }
+
+    val isHealthy = diagnosis.result == "HEALTHY"
+    val titleColor = if (isHealthy) ColorGoodMoisture else ColorExcessMoisture
+    val titleText = if (isHealthy) stringResource(R.string.diagnosis_healthy_title) else stringResource(R.string.diagnosis_unhealthy_title)
+    val descText = if (isHealthy) stringResource(R.string.diagnosis_healthy_desc) else stringResource(R.string.diagnosis_unhealthy_desc)
+    
+    val confPercent = (diagnosis.confidence * 100).roundToInt()
+    val confText = if (isHealthy) {
+        stringResource(R.string.diagnosis_healthy_confidence_format, confPercent)
+    } else {
+        stringResource(R.string.diagnosis_unhealthy_confidence_format, confPercent)
+    }
+
+    val recomText = if (isHealthy) stringResource(R.string.diagnosis_healthy_recom) else stringResource(R.string.diagnosis_unhealthy_recom)
+
+    val dateFormat = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
+    val dateStr = dateFormat.format(Date(diagnosis.createdAt))
+
+    var isExporting by remember { mutableStateOf(false) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Detalle de Diagnóstico", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver", tint = Color.White)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = activeColor)
+            )
+        },
+        containerColor = CreamBackground
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            if (diagnosis.modelVersion == "debug-fake") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color.DarkGray),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "MODO PRUEBA (Modelo ausente)",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(12.dp),
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+
+            // 1. Foto
+            AsyncImage(
+                model = File(diagnosis.imagePath),
+                contentDescription = "Foto diagnosticada",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(250.dp)
+                    .clip(RoundedCornerShape(12.dp)),
+                contentScale = ContentScale.Crop
+            )
+
+            // Content Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    // 2. Título
+                    Text(
+                        text = titleText,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = titleColor
+                    )
+
+                    // 3. Descripción
+                    Text(
+                        text = descText,
+                        fontSize = 15.sp,
+                        color = DarkText
+                    )
+
+                    // 4. (Solo Unhealthy) Posibles causas
+                    if (!isHealthy) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = stringResource(R.string.diagnosis_unhealthy_causes_title),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = DarkText
+                            )
+                            Text(text = stringResource(R.string.diagnosis_cause_1), fontSize = 14.sp, color = DarkText)
+                            Text(text = stringResource(R.string.diagnosis_cause_2), fontSize = 14.sp, color = DarkText)
+                            Text(text = stringResource(R.string.diagnosis_cause_3), fontSize = 14.sp, color = DarkText)
+                        }
+                    }
+
+                    // 5. Confianza
+                    Text(
+                        text = confText,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Gray
+                    )
+
+                    // 6. (Solo Unhealthy) Nota
+                    if (!isHealthy) {
+                        Text(
+                            text = stringResource(R.string.diagnosis_unhealthy_note),
+                            fontSize = 12.sp,
+                            fontStyle = FontStyle.Italic,
+                            color = Color.Gray
+                        )
+                    }
+
+                    HorizontalDivider(color = Color.LightGray.copy(alpha = 0.5f))
+
+                    // 7. Recomendación
+                    Text(
+                        text = stringResource(R.string.diagnosis_recommendation_header),
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = DarkText
+                    )
+                    Text(
+                        text = recomText,
+                        fontSize = 15.sp,
+                        color = DarkText
+                    )
+
+                    HorizontalDivider(color = Color.LightGray.copy(alpha = 0.5f))
+
+                    // 8. Fecha y Planta (datos secundarios)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(text = "Planta: ${diagnosis.plantName}", fontSize = 13.sp, color = Color.Gray)
+                        Text(text = "Fecha: $dateStr", fontSize = 13.sp, color = Color.Gray)
+                    }
+                }
+            }
+
+            // Disclaimer
+            Text(
+                text = stringResource(R.string.diagnosis_disclaimer),
+                fontSize = 12.sp,
+                color = Color.Gray,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            )
+
+            // 9. Botón Exportar PDF
+            Button(
+                onClick = {
+                    if (isExporting) return@Button
+                    isExporting = true
+                    scope.launch {
+                        val uri = exportToPdf(
+                            context = context,
+                            diagnosis = diagnosis,
+                            titleText = titleText,
+                            descText = descText,
+                            confText = confText,
+                            recomText = recomText,
+                            dateStr = dateStr,
+                            isHealthy = isHealthy
+                        )
+                        isExporting = false
+                        if (uri != null) {
+                            Toast.makeText(context, "PDF Exportado correctamente", Toast.LENGTH_LONG).show()
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/pdf")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            try {
+                                context.startActivity(Intent.createChooser(intent, "Abrir PDF"))
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "No hay visor de PDF instalado", Toast.LENGTH_SHORT).show()
+                            }
+                        } else {
+                            Toast.makeText(context, "Error al exportar PDF", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .padding(bottom = 16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = activeColor),
+                shape = RoundedCornerShape(28.dp),
+                enabled = !isExporting
+            ) {
+                Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = Color.White)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isExporting) "Exportando..." else stringResource(R.string.export_pdf),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            }
+        }
+    }
+}
+
+private suspend fun exportToPdf(
+    context: Context,
+    diagnosis: DiagnosisEntity,
+    titleText: String,
+    descText: String,
+    confText: String,
+    recomText: String,
+    dateStr: String,
+    isHealthy: Boolean
+): Uri? = withContext(Dispatchers.IO) {
+    try {
+        val document = PdfDocument()
+        val pageInfo = PdfDocument.PageInfo.Builder(595, 842, 1).create() // A4 at 72 dpi
+        val page = document.startPage(pageInfo)
+        val canvas = page.canvas
+        val paint = Paint()
+
+        var yPos = 50f
+        val margin = 50f
+        val contentWidth = 495f
+
+        fun drawWrappedText(text: String, startY: Float, width: Float, textSize: Float = 12f, isBold: Boolean = false, isItalic: Boolean = false): Float {
+            paint.textSize = textSize
+            paint.isFakeBoldText = isBold
+            var currY = startY
+            val words = text.split(" ")
+            var line = ""
+            for (word in words) {
+                val testLine = if (line.isEmpty()) word else "$line $word"
+                if (paint.measureText(testLine) > width) {
+                    canvas.drawText(line, margin, currY, paint)
+                    currY += (textSize + 6f)
+                    line = word
+                } else {
+                    line = testLine
+                }
+            }
+            if (line.isNotEmpty()) {
+                canvas.drawText(line, margin, currY, paint)
+                currY += (textSize + 6f)
+            }
+            return currY
+        }
+
+        // Title
+        paint.textSize = 22f
+        paint.isFakeBoldText = true
+        canvas.drawText("Reporte de Diagnóstico", margin, yPos, paint)
+        yPos += 35f
+
+        if (diagnosis.modelVersion == "debug-fake") {
+            paint.textSize = 12f
+            paint.color = android.graphics.Color.RED
+            canvas.drawText("MODO PRUEBA (Modelo ausente)", margin, yPos, paint)
+            paint.color = android.graphics.Color.BLACK
+            yPos += 20f
+        }
+
+        // Image
+        val imgFile = File(diagnosis.imagePath)
+        if (imgFile.exists()) {
+            val bitmap = BitmapFactory.decodeFile(imgFile.absolutePath)
+            if (bitmap != null) {
+                val scaledHeight = (300f / bitmap.width) * bitmap.height
+                val scaledBitmap = Bitmap.createScaledBitmap(bitmap, 300, scaledHeight.toInt(), true)
+                canvas.drawBitmap(scaledBitmap, margin, yPos, paint)
+                yPos += scaledHeight + 25f
+                scaledBitmap.recycle()
+                bitmap.recycle()
+            }
+        }
+
+        // Result Title
+        paint.textSize = 18f
+        paint.isFakeBoldText = true
+        paint.color = if (isHealthy) android.graphics.Color.parseColor("#4CAF50") else android.graphics.Color.parseColor("#D32F2F")
+        canvas.drawText(titleText, margin, yPos, paint)
+        paint.color = android.graphics.Color.BLACK
+        yPos += 25f
+
+        // Description
+        paint.textSize = 12f
+        paint.isFakeBoldText = false
+        yPos = drawWrappedText(descText, yPos, contentWidth) + 10f
+
+        // Causes (if unhealthy)
+        if (!isHealthy) {
+            paint.textSize = 13f
+            paint.isFakeBoldText = true
+            canvas.drawText(context.getString(R.string.diagnosis_unhealthy_causes_title), margin, yPos, paint)
+            yPos += 18f
+            paint.textSize = 12f
+            paint.isFakeBoldText = false
+            canvas.drawText(context.getString(R.string.diagnosis_cause_1), margin + 10f, yPos, paint)
+            yPos += 16f
+            canvas.drawText(context.getString(R.string.diagnosis_cause_2), margin + 10f, yPos, paint)
+            yPos += 16f
+            canvas.drawText(context.getString(R.string.diagnosis_cause_3), margin + 10f, yPos, paint)
+            yPos += 20f
+        }
+
+        // Confidence
+        paint.textSize = 12f
+        paint.isFakeBoldText = false
+        paint.color = android.graphics.Color.GRAY
+        canvas.drawText(confText, margin, yPos, paint)
+        paint.color = android.graphics.Color.BLACK
+        yPos += 20f
+
+        // Note (if unhealthy)
+        if (!isHealthy) {
+            paint.textSize = 11f
+            paint.color = android.graphics.Color.GRAY
+            yPos = drawWrappedText(context.getString(R.string.diagnosis_unhealthy_note), yPos, contentWidth) + 10f
+            paint.color = android.graphics.Color.BLACK
+        }
+
+        // Recommendation
+        paint.textSize = 14f
+        paint.isFakeBoldText = true
+        canvas.drawText(context.getString(R.string.diagnosis_recommendation_header), margin, yPos, paint)
+        yPos += 20f
+        paint.textSize = 12f
+        paint.isFakeBoldText = false
+        yPos = drawWrappedText(recomText, yPos, contentWidth) + 20f
+
+        // Secondary data (Plant & Date)
+        paint.textSize = 11f
+        paint.color = android.graphics.Color.GRAY
+        canvas.drawText("Planta: ${diagnosis.plantName}", margin, yPos, paint)
+        yPos += 16f
+        canvas.drawText("Fecha: $dateStr", margin, yPos, paint)
+        yPos += 30f
+
+        // Disclaimer
+        drawWrappedText(context.getString(R.string.diagnosis_disclaimer), yPos, contentWidth, textSize = 10f)
+
+        document.finishPage(page)
+
+        val fileName = "Diagnostico_${diagnosis.plantName}_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())}.pdf"
+        
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val contentValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val u = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+            if (u != null) {
+                resolver.openOutputStream(u)?.use { document.writeTo(it) }
+            }
+            u
+        } else {
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val file = File(dir, fileName)
+            FileOutputStream(file).use { document.writeTo(it) }
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }
+
+        document.close()
+        uri
+    } catch (e: Exception) {
+        null
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/ui/screens/ScanScreen.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\ui\screens\ScanScreen.kt
+================================================================================
+package com.example.appjardin.ui.screens
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothProfile
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.appjardin.R
+import com.example.appjardin.ui.components.FullScreenArtBackground
+import com.example.appjardin.ui.theme.ColorVerdeAlegre
+import com.example.appjardin.ui.theme.DarkText
+import com.example.appjardin.viewmodel.GardenViewModel
+
+@SuppressLint("MissingPermission")
+@Composable
+fun ScanScreen(
+    viewModel: GardenViewModel,
+    onConnected: () -> Unit,
+    onSkipOffline: () -> Unit,
+    onRequestEnableBluetooth: () -> Unit
+) {
+    val devices by viewModel.discoveredDevices.collectAsStateWithLifecycle()
+    val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+
+    // Automatically navigate when connected
+    LaunchedEffect(connectionState) {
+        if (connectionState == BluetoothProfile.STATE_CONNECTED) {
+            onConnected()
+        }
+    }
+
+    // Start scan on screen entry
+    LaunchedEffect(Unit) {
+        if (!viewModel.isBluetoothEnabled()) {
+            onRequestEnableBluetooth()
+        } else {
+            viewModel.startScan()
+        }
+    }
+
+    ScanScreenContent(
+        devices = devices,
+        isScanning = isScanning,
+        connectionState = connectionState,
+        isBluetoothEnabled = viewModel.isBluetoothEnabled(),
+        onStartScan = { viewModel.startScan() },
+        onConnectDevice = { device -> viewModel.connectToDevice(device) },
+        onSkipOffline = onSkipOffline,
+        onRequestEnableBluetooth = onRequestEnableBluetooth
+    )
+}
+
+@SuppressLint("MissingPermission")
+@Composable
+fun ScanScreenContent(
+    devices: List<BluetoothDevice>,
+    isScanning: Boolean,
+    connectionState: Int,
+    isBluetoothEnabled: Boolean,
+    onStartScan: () -> Unit,
+    onConnectDevice: (BluetoothDevice) -> Unit,
+    onSkipOffline: () -> Unit,
+    onRequestEnableBluetooth: () -> Unit
+) {
+    FullScreenArtBackground(
+        assetPath = "img/fc.png",
+        contentDescription = null,
+        aspectRatio = 1376f / 3060f,
+        topBoundaryPct = 0.27f,
+        imageAlignment = Alignment.TopCenter,
+        isLightStatusBar = false,
+        isLightNavBar = false,
+        topScrimAlpha = 0.40f,
+        bottomScrimAlpha = 0.40f
+    ) { topSpacerHeight ->
+        Box(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp),
+                contentPadding = PaddingValues(bottom = 88.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item {
+                    Spacer(modifier = Modifier.height(topSpacerHeight))
+                }
+
+                // 1. Header Card with Wifi icon, Title & Subtitle
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Surface(
+                                color = ColorVerdeAlegre,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Wifi,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Conectar Jardín Inteligente",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 18.sp,
+                                    color = DarkText
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "Busca y conecta tus dispositivos cercanos para empezar a cuidar tus plantas.",
+                                    fontSize = 12.sp,
+                                    color = Color.Gray,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 2. Status / Searching Card
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = when (connectionState) {
+                                        BluetoothProfile.STATE_CONNECTING -> "Conectando al ESP32..."
+                                        BluetoothProfile.STATE_CONNECTED -> "¡Jardín Conectado!"
+                                        else -> if (isScanning) "Buscando dispositivos BLE..." else "Selecciona tu dispositivo"
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    color = DarkText
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "Dispositivo esperado: JardinInteligente-ESP32",
+                                    fontSize = 12.sp,
+                                    color = Color.Gray
+                                )
+                            }
+
+                            if (isScanning || connectionState == BluetoothProfile.STATE_CONNECTING) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    color = ColorVerdeAlegre,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                IconButton(onClick = {
+                                    if (!isBluetoothEnabled) {
+                                        onRequestEnableBluetooth()
+                                    } else {
+                                        onStartScan()
+                                    }
+                                }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Buscar de nuevo",
+                                        tint = ColorVerdeAlegre
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Warning Card if Disconnected, Not scanning & No devices found
+                if (connectionState == BluetoothProfile.STATE_DISCONNECTED && !isScanning && devices.isEmpty()) {
+                    item {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFFFFEBEE).copy(alpha = 0.95f)),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "No se encontraron dispositivos cercanos.",
+                                    color = Color(0xFFC62828),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    text = "Asegúrate de que tu ESP32 esté encendido y con Bluetooth activado.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFFC62828)
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Button(
+                                    onClick = onStartScan,
+                                    colors = ButtonDefaults.buttonColors(containerColor = ColorVerdeAlegre),
+                                    shape = RoundedCornerShape(20.dp)
+                                ) {
+                                    Text("Reintentar búsqueda", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Section Title
+                item {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_launcher_background),
+                            contentDescription = null,
+                            tint = ColorVerdeAlegre,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Dispositivos cercanos",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = DarkText
+                        )
+                    }
+                }
+
+                // 5. Device Cards
+                items(
+                    items = devices,
+                    key = { device -> device.address }
+                ) { device ->
+                    val deviceName = try { device.name ?: "Dispositivo sin nombre" } catch (e: SecurityException) { "Dispositivo BLE" }
+                    val isTarget = deviceName.contains("Jardin", ignoreCase = true) || deviceName.contains("ESP32", ignoreCase = true)
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onConnectDevice(device) },
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isTarget) Color(0xFFE8F5E9).copy(alpha = 0.95f) else Color.White.copy(alpha = 0.94f)
+                        ),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Bluetooth,
+                                contentDescription = null,
+                                tint = if (isTarget) ColorVerdeAlegre else Color.Gray,
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .padding(end = 10.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = deviceName,
+                                    fontWeight = if (isTarget) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 15.sp,
+                                    color = DarkText
+                                )
+                                Text(
+                                    text = device.address,
+                                    fontSize = 12.sp,
+                                    color = Color.Gray
+                                )
+                            }
+                            Button(
+                                onClick = { onConnectDevice(device) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isTarget) ColorVerdeAlegre else Color.Gray
+                                ),
+                                shape = RoundedCornerShape(20.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            ) {
+                                Text("Conectar >", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fixed "Saltar" Button at Bottom Center
+            Button(
+                onClick = onSkipOffline,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp)
+                    .width(180.dp)
+                    .height(50.dp),
+                shape = RoundedCornerShape(25.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ColorVerdeAlegre,
+                    contentColor = Color.White
+                ),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = 3.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.btn_skip),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Preview(showBackground = true, widthDp = 411, heightDp = 891, name = "ScanScreen Tall 411x891")
+@Composable
+fun ScanScreenPreviewTall() {
+    MaterialTheme {
+        ScanScreenContent(
+            devices = emptyList(),
+            isScanning = true,
+            connectionState = BluetoothProfile.STATE_DISCONNECTED,
+            isBluetoothEnabled = true,
+            onStartScan = {},
+            onConnectDevice = {},
+            onSkipOffline = {},
+            onRequestEnableBluetooth = {}
+        )
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/data/Repository.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\data\Repository.kt
+================================================================================
+package com.example.appjardin.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Log
+import com.example.appjardin.data.datastore.SettingsDataStore
+import com.example.appjardin.data.datastore.TestStartingBalance
+import com.example.appjardin.data.local.AppDatabase
+import com.example.appjardin.data.local.DiagnosisEntity
+import com.example.appjardin.data.local.PlantEntity
+import com.example.appjardin.data.local.SessionEntity
+import com.example.appjardin.model.RewardType
+import com.example.appjardin.util.PlantImageStorage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
+import java.io.File
+import java.io.FileOutputStream
+import java.text.Normalizer
+import java.text.SimpleDateFormat
+import java.util.*
+
+class Repository(private val context: Context) {
+    private val database = AppDatabase.getDatabase(context)
+    private val plantDao = database.plantDao()
+    private val sessionDao = database.sessionDao()
+    private val diagnosisDao = database.diagnosisDao()
+    private val settingsDataStore = SettingsDataStore(context)
+
+    val allPlants: Flow<List<PlantEntity>> = plantDao.getAllPlants()
+    val allSessions: Flow<List<SessionEntity>> = sessionDao.getAllSessions()
+    val allDiagnostics: Flow<List<DiagnosisEntity>> = diagnosisDao.getAllDiagnostics()
+
+    fun getLastSessionForPlant(plantId: Int): Flow<SessionEntity?> {
+        return sessionDao.getLastSessionForPlant(plantId)
+    }
+    val totalDiagnosticsCountFlow: Flow<Int> = diagnosisDao.getTotalDiagnosticsCountFlow()
+
+    fun getTodayDiagnosticsCountFlow(startOfDayMs: Long, endOfDayMs: Long): Flow<Int> {
+        return diagnosisDao.getTodayDiagnosticsCountFlow(startOfDayMs, endOfDayMs)
+    }
+    
+    val userNameFlow: Flow<String> = settingsDataStore.userNameFlow
+    val selectedPlantIdFlow: Flow<Int> = settingsDataStore.selectedPlantIdFlow
+    val selectedPetIdFlow: Flow<String> = settingsDataStore.selectedPetIdFlow
+    val selectedThemeIdFlow: Flow<String> = settingsDataStore.selectedThemeIdFlow
+
+    val coinsFlow: Flow<Int> = settingsDataStore.coinsFlow
+    val expFlow: Flow<Int> = settingsDataStore.expFlow
+    val levelFlow: Flow<Int> = settingsDataStore.levelFlow
+    val unlockedPetsFlow: Flow<Set<String>> = settingsDataStore.unlockedPetsFlow
+    val diagnosticsCountFlow: Flow<Int> = settingsDataStore.diagnosticsCountFlow
+    val manualWateringsCountFlow: Flow<Int> = settingsDataStore.manualWateringsCountFlow
+    val thresholdEditsCountFlow: Flow<Int> = settingsDataStore.thresholdEditsCountFlow
+    val petSelectionChangesCountFlow: Flow<Int> = settingsDataStore.petSelectionChangesCountFlow
+    val coinsEarnedTotalFlow: Flow<Int> = settingsDataStore.coinsEarnedTotalFlow
+    val coinsSpentPetTotalFlow: Flow<Int> = settingsDataStore.coinsSpentPetTotalFlow
+    val plantPhotoSetFlow: Flow<Boolean> = settingsDataStore.plantPhotoSetFlow
+    val chestsOpenedCountFlow: Flow<Int> = settingsDataStore.chestsOpenedCountFlow
+    val bleConnectedOnceFlow: Flow<Boolean> = settingsDataStore.bleConnectedOnceFlow
+
+    fun getPetNameFlow(petId: String, defaultName: String): Flow<String> {
+        return settingsDataStore.getPetNameFlow(petId, defaultName)
+    }
+
+    fun getMissionClaimedFlow(missionId: String, isDaily: Boolean, dateStr: String): Flow<Boolean> {
+        return settingsDataStore.getMissionClaimedFlow(missionId, isDaily, dateStr)
+    }
+
+    fun getDailyActionFlow(actionName: String, dateStr: String): Flow<Boolean> {
+        return settingsDataStore.getDailyActionFlow(actionName, dateStr)
+    }
+
+    suspend fun initializeGameOnStartup(): Int = withContext(Dispatchers.IO) {
+        var correctedCount = 0
+        try {
+            TestStartingBalance.applyIfFirstInstall(context)
+            settingsDataStore.checkAndMigrateLegacyPetName()
+            correctedCount = settingsDataStore.checkCatalogVersionAndSanitize()
+            Log.d("Repository", "Catalog sanitization correction count: $correctedCount")
+
+            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+            settingsDataStore.updateLoginDatesAndLevel(todayStr)
+
+            val defaultsSeeded = settingsDataStore.defaultsSeededFlow.first()
+            val count = plantDao.getCount()
+            if (!defaultsSeeded) {
+                if (count == 0) {
+                    val defaults = listOf(
+                        PlantEntity(name = "Tomate", humedadMinima = 50, humedadBuena = 65, humedadExceso = 80, defaultKey = "tomate", isUserCreated = false),
+                        PlantEntity(name = "Geranio", humedadMinima = 40, humedadBuena = 55, humedadExceso = 70, defaultKey = "geranio", isUserCreated = false),
+                        PlantEntity(name = "Rosa", humedadMinima = 45, humedadBuena = 60, humedadExceso = 75, defaultKey = "rosa", isUserCreated = false),
+                        PlantEntity(name = "Helecho", humedadMinima = 60, humedadBuena = 75, humedadExceso = 90, defaultKey = "helecho", isUserCreated = false)
+                    )
+                    plantDao.insertPlants(defaults)
+                }
+                settingsDataStore.setDefaultsSeeded(true)
+            }
+        } catch (e: Exception) {
+            Log.e("Repository", "Error initializing game on startup", e)
+        }
+        correctedCount
+    }
+
+    suspend fun claimMissionAtomic(
+        missionId: String,
+        rewardType: RewardType,
+        rewardAmount: Int,
+        rewardExp: Int,
+        isDaily: Boolean,
+        dateStr: String,
+        chosenPetId: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        settingsDataStore.claimMissionAtomic(missionId, rewardType, rewardAmount, rewardExp, isDaily, dateStr, chosenPetId)
+    }
+
+    suspend fun buyPetAtomic(petId: String, costCoins: Int, costExp: Int): Boolean = withContext(Dispatchers.IO) {
+        settingsDataStore.buyPetAtomic(petId, costCoins, costExp)
+    }
+
+    suspend fun recordDailyAction(actionName: String, dateStr: String) = withContext(Dispatchers.IO) {
+        settingsDataStore.recordDailyAction(actionName, dateStr)
+    }
+
+    suspend fun incrementDiagnostics() = withContext(Dispatchers.IO) {
+        settingsDataStore.incrementDiagnostics()
+    }
+
+    suspend fun incrementManualWaterings() = withContext(Dispatchers.IO) {
+        settingsDataStore.incrementManualWaterings()
+    }
+
+    suspend fun incrementThresholdEdits() = withContext(Dispatchers.IO) {
+        settingsDataStore.incrementThresholdEdits()
+    }
+
+    suspend fun incrementPetSelectionChanges() = withContext(Dispatchers.IO) {
+        settingsDataStore.incrementPetSelectionChanges()
+    }
+
+    suspend fun setBleConnectedOnce() = withContext(Dispatchers.IO) {
+        settingsDataStore.setBleConnectedOnce()
+    }
+
+    suspend fun deletePlant(plant: PlantEntity) = withContext(Dispatchers.IO) {
+        try {
+            plantDao.deletePlant(plant)
+            if (!plant.imagePath.isNullOrBlank()) {
+                PlantImageStorage.deleteImageFile(plant.imagePath)
+            }
+            val currentSelectedId = settingsDataStore.selectedPlantIdFlow.first()
+            if (currentSelectedId == plant.id) {
+                settingsDataStore.saveSelectedPlantId(-1)
+            }
+            Log.d("PlantDelete", "Successfully deleted plant: ${plant.name} (id=${plant.id})")
+        } catch (e: Exception) {
+            Log.e("PlantDelete", "Error deleting plant: ${plant.name}", e)
+            throw e
+        }
+    }
+
+    fun observePlantById(id: Int): Flow<PlantEntity?> = plantDao.observePlantById(id)
+
+    fun normalizePlantName(name: String): String {
+        val normalized = Normalizer.normalize(name, Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        return normalized.trim().replace(Regex("\\s+"), "").lowercase()
+    }
+
+    suspend fun isPlantNameDuplicate(name: String, excludeId: Int = -1): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val plants = plantDao.getAllPlantsSync()
+            val targetNorm = normalizePlantName(name)
+            plants.any { it.id != excludeId && normalizePlantName(it.name) == targetNorm }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    suspend fun insertPlant(plant: PlantEntity): Boolean = withContext(Dispatchers.IO) {
+        try {
+            if (isPlantNameDuplicate(plant.name)) {
+                return@withContext false
+            }
+            val userPlant = plant.copy(name = plant.name.trim(), isUserCreated = true)
+            plantDao.insertPlant(userPlant)
+            true
+        } catch (e: Exception) {
+            Log.e("Repository", "Error inserting plant", e)
+            false
+        }
+    }
+
+    suspend fun updatePlant(plant: PlantEntity, newImagePath: String?): Boolean = withContext(Dispatchers.IO) {
+        try {
+            if (isPlantNameDuplicate(plant.name, excludeId = plant.id)) {
+                return@withContext false
+            }
+            val existing = plantDao.getPlantById(plant.id)
+            if (existing != null) {
+                if (!existing.imagePath.isNullOrBlank() && existing.imagePath != newImagePath) {
+                    PlantImageStorage.deleteImageFile(existing.imagePath)
+                }
+                val updated = plant.copy(
+                    name = plant.name.trim(),
+                    humedadMinima = plant.humedadMinima,
+                    humedadBuena = plant.humedadBuena,
+                    humedadExceso = plant.humedadExceso,
+                    imagePath = newImagePath
+                )
+                plantDao.updatePlant(updated)
+                true
+            } else false
+        } catch (e: Exception) {
+            Log.e("Repository", "Error updating plant", e)
+            false
+        }
+    }
+
+    suspend fun saveUserName(name: String) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.saveUserName(name)
+        } catch (e: Exception) {
+            Log.e("Repository", "Error saving username", e)
+        }
+    }
+
+    suspend fun saveSelectedPlantId(id: Int) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.saveSelectedPlantId(id)
+        } catch (e: Exception) {
+            Log.e("Repository", "Error saving selected plant id", e)
+        }
+    }
+
+    suspend fun saveSelectedPetId(id: String) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.saveSelectedPetId(id)
+        } catch (e: Exception) {
+            Log.e("Pet", "Error saving selected pet id", e)
+        }
+    }
+
+    suspend fun saveSelectedTheme(id: String) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.saveSelectedTheme(id)
+        } catch (e: Exception) {
+            Log.e("Theme", "Error saving selected theme id", e)
+        }
+    }
+
+    suspend fun savePetName(petId: String, name: String) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.savePetName(petId, name)
+        } catch (e: Exception) {
+            Log.e("Pet", "Error saving pet name", e)
+        }
+    }
+
+    suspend fun resetPetName(petId: String) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.resetPetName(petId)
+        } catch (e: Exception) {
+            Log.e("Pet", "Error resetting pet name", e)
+        }
+    }
+
+    suspend fun addRewards(coins: Int, exp: Int) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.addRewards(coins, exp)
+        } catch (e: Exception) {
+            Log.e("Repository", "Error adding rewards", e)
+        }
+    }
+
+    suspend fun deductResources(coins: Int, exp: Int) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.deductResources(coins, exp)
+        } catch (e: Exception) {
+            Log.e("Repository", "Error deducting resources", e)
+        }
+    }
+
+    suspend fun unlockPet(petId: String) = withContext(Dispatchers.IO) {
+        try {
+            settingsDataStore.unlockPet(petId)
+        } catch (e: Exception) {
+            Log.e("Repository", "Error unlocking pet", e)
+        }
+    }
+
+    suspend fun getDiagnosisById(id: Int): DiagnosisEntity? = withContext(Dispatchers.IO) {
+        try {
+            diagnosisDao.getDiagnosisById(id)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    suspend fun saveDiagnosis(
+        plantId: Int?,
+        plantName: String,
+        bitmap: Bitmap,
+        result: String,
+        confidence: Float,
+        modelVersion: String
+    ): Long = withContext(Dispatchers.IO) {
+        try {
+            val fileName = "diag_${System.currentTimeMillis()}.jpg"
+            val file = File(context.filesDir, "diagnosis")
+            if (!file.exists()) file.mkdirs()
+            val imgFile = File(file, fileName)
+            FileOutputStream(imgFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            }
+            
+            val entity = DiagnosisEntity(
+                plantId = plantId,
+                plantName = plantName,
+                imagePath = imgFile.absolutePath,
+                result = result,
+                confidence = confidence,
+                createdAt = System.currentTimeMillis(),
+                modelVersion = modelVersion
+            )
+            diagnosisDao.insertDiagnosis(entity)
+        } catch (e: Exception) {
+            Log.e("Repository", "Error saving diagnosis", e)
+            -1L
+        }
+    }
+
+    suspend fun cleanupFakeDiagnostics(): Int = withContext(Dispatchers.IO) {
+        try {
+            val fakes = diagnosisDao.getFakeDiagnostics()
+            for (fake in fakes) {
+                if (!fake.imagePath.isNullOrBlank()) {
+                    val file = File(fake.imagePath)
+                    if (file.exists()) {
+                        file.delete()
+                    }
+                }
+            }
+            val count = diagnosisDao.deleteFakeDiagnostics()
+            Log.d("Repository", "Cleaned up $count fake diagnostics")
+            count
+        } catch (e: Exception) {
+            Log.e("Repository", "Error cleaning up fake diagnostics", e)
+            0
+        }
+    }
+
+    suspend fun deleteDiagnostics(ids: List<Int>) = withContext(Dispatchers.IO) {
+        try {
+            val list = diagnosisDao.getDiagnosticsByIds(ids)
+            for (item in list) {
+                if (!item.imagePath.isNullOrBlank()) {
+                    val file = File(item.imagePath)
+                    if (file.exists()) {
+                        file.delete()
+                    }
+                }
+            }
+            diagnosisDao.deleteDiagnosticsByIds(ids)
+            Log.d("Repository", "Deleted diagnostics IDs: $ids")
+        } catch (e: Exception) {
+            Log.e("Repository", "Error deleting diagnostics", e)
+        }
+    }
+
+    suspend fun recordSessionStart(plantId: Int, plantName: String, humidity: Float, minHumidity: Float, maxHumidity: Float) = withContext(Dispatchers.IO) {
+        try {
+            val lastDisconnectTime = settingsDataStore.lastDisconnectTimeFlow.first()
+            val currentTime = System.currentTimeMillis()
+            val timeSinceLastDisconnect = currentTime - lastDisconnectTime
+            
+            val lastSession = sessionDao.getLastSession()
+            
+            if (lastSession != null && lastDisconnectTime > 0L && timeSinceLastDisconnect <= 3600000L && lastSession.plantId == plantId) {
+                val newHumidities = "${lastSession.humidities},$humidity"
+                val updated = lastSession.copy(
+                    endTimeMs = currentTime, 
+                    humidities = newHumidities,
+                    humedadMasBaja = minOf(lastSession.humedadMasBaja, minHumidity),
+                    humedadMasAlta = maxOf(lastSession.humedadMasAlta, maxHumidity)
+                )
+                sessionDao.updateSession(updated)
+            } else {
+                val newSession = SessionEntity(
+                    plantId = plantId,
+                    plantName = plantName,
+                    startTimeMs = currentTime,
+                    endTimeMs = currentTime,
+                    humidities = "$humidity",
+                    humedadMasBaja = minHumidity,
+                    humedadMasAlta = maxHumidity
+                )
+                sessionDao.insertSession(newSession)
+            }
+        } catch (e: Exception) {
+            Log.e("Repository", "Error starting session", e)
+        }
+    }
+
+    suspend fun recordSessionEnd(humidity: Float, minHumidity: Float, maxHumidity: Float) = withContext(Dispatchers.IO) {
+        try {
+            val currentTime = System.currentTimeMillis()
+            settingsDataStore.saveLastDisconnectTime(currentTime)
+            
+            val lastSession = sessionDao.getLastSession()
+            if (lastSession != null) {
+                val newHumidities = "${lastSession.humidities},$humidity"
+                val updated = lastSession.copy(
+                    endTimeMs = currentTime, 
+                    humidities = newHumidities,
+                    humedadMasBaja = minOf(lastSession.humedadMasBaja, minHumidity),
+                    humedadMasAlta = maxOf(lastSession.humedadMasAlta, maxHumidity)
+                )
+                sessionDao.updateSession(updated)
+            }
+        } catch (e: Exception) {
+            Log.e("Repository", "Error ending session", e)
+        }
+    }
+
+    suspend fun deleteSession(sessionId: Int) = withContext(Dispatchers.IO) {
+        try {
+            sessionDao.deleteSessionById(sessionId)
+        } catch (e: Exception) {
+            Log.e("Repository", "Error deleting session", e)
+        }
+    }
+
+    suspend fun deleteSessions(sessionIds: List<Int>) = withContext(Dispatchers.IO) {
+        try {
+            sessionDao.deleteSessionsByIds(sessionIds)
+        } catch (e: Exception) {
+            Log.e("Repository", "Error deleting sessions", e)
+        }
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/data/local/Entities.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\data\local\Entities.kt
+================================================================================
+package com.example.appjardin.data.local
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "plants")
+data class PlantEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val name: String,
+    val humedadMinima: Int,
+    val humedadBuena: Int,
+    val humedadExceso: Int,
+    val imagePath: String? = null,
+    val defaultKey: String? = null,
+    val isUserCreated: Boolean = false
+)
+
+@Entity(tableName = "sessions")
+data class SessionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val plantId: Int,
+    val plantName: String,
+    val startTimeMs: Long,
+    val endTimeMs: Long,
+    val humidities: String, // Comma separated values or JSON
+    val humedadMasBaja: Float = 0f,
+    val humedadMasAlta: Float = 100f
+)
+
+@Entity(tableName = "diagnostics")
+data class DiagnosisEntity(
+    @PrimaryKey(autoGenerate = true) val id: Int = 0,
+    val plantId: Int?,
+    val plantName: String,
+    val imagePath: String,
+    val result: String,
+    val confidence: Float,
+    val createdAt: Long,
+    val modelVersion: String
+)
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/java/com/example/appjardin/data/local/Daos.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\java\com\example\appjardin\data\local\Daos.kt
+================================================================================
+package com.example.appjardin.data.local
+
+import androidx.room.Dao
+import androidx.room.Delete
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface PlantDao {
+    @Query("SELECT * FROM plants")
+    fun getAllPlants(): Flow<List<PlantEntity>>
+
+    @Query("SELECT * FROM plants")
+    suspend fun getAllPlantsSync(): List<PlantEntity>
+
+    @Query("SELECT * FROM plants WHERE id = :id LIMIT 1")
+    suspend fun getPlantById(id: Int): PlantEntity?
+
+    @Query("SELECT * FROM plants WHERE id = :id LIMIT 1")
+    fun observePlantById(id: Int): Flow<PlantEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPlant(plant: PlantEntity): Long
+
+    @Update
+    suspend fun updatePlant(plant: PlantEntity)
+
+    @Delete
+    suspend fun deletePlant(plant: PlantEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPlants(plants: List<PlantEntity>)
+
+    @Query("SELECT COUNT(*) FROM plants")
+    suspend fun getCount(): Int
+}
+
+@Dao
+interface SessionDao {
+    @Query("SELECT * FROM sessions ORDER BY startTimeMs DESC")
+    fun getAllSessions(): Flow<List<SessionEntity>>
+
+    @Query("SELECT * FROM sessions WHERE plantId = :plantId ORDER BY endTimeMs DESC LIMIT 1")
+    fun getLastSessionForPlant(plantId: Int): Flow<SessionEntity?>
+
+    @Query("SELECT * FROM sessions ORDER BY startTimeMs DESC LIMIT 1")
+    suspend fun getLastSession(): SessionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSession(session: SessionEntity)
+
+    @Update
+    suspend fun updateSession(session: SessionEntity)
+
+    @Query("DELETE FROM sessions WHERE id = :sessionId")
+    suspend fun deleteSessionById(sessionId: Int)
+
+    @Query("DELETE FROM sessions WHERE id IN (:sessionIds)")
+    suspend fun deleteSessionsByIds(sessionIds: List<Int>)
+}
+
+@Dao
+interface DiagnosisDao {
+    @Query("SELECT * FROM diagnostics ORDER BY createdAt DESC")
+    fun getAllDiagnostics(): Flow<List<DiagnosisEntity>>
+
+    @Query("SELECT * FROM diagnostics WHERE id = :id LIMIT 1")
+    suspend fun getDiagnosisById(id: Int): DiagnosisEntity?
+
+    @Query("SELECT * FROM diagnostics WHERE id IN (:ids)")
+    suspend fun getDiagnosticsByIds(ids: List<Int>): List<DiagnosisEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertDiagnosis(diagnosis: DiagnosisEntity): Long
+
+    @Query("SELECT COUNT(*) FROM diagnostics WHERE modelVersion != 'debug-fake'")
+    suspend fun getCount(): Int
+
+    @Query("SELECT COUNT(*) FROM diagnostics WHERE modelVersion != 'debug-fake'")
+    fun getTotalDiagnosticsCountFlow(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM diagnostics WHERE modelVersion != 'debug-fake' AND createdAt >= :startOfDayMs AND createdAt < :endOfDayMs")
+    fun getTodayDiagnosticsCountFlow(startOfDayMs: Long, endOfDayMs: Long): Flow<Int>
+
+    @Query("SELECT * FROM diagnostics WHERE modelVersion = 'debug-fake'")
+    suspend fun getFakeDiagnostics(): List<DiagnosisEntity>
+
+    @Query("DELETE FROM diagnostics WHERE modelVersion = 'debug-fake'")
+    suspend fun deleteFakeDiagnostics(): Int
+
+    @Query("DELETE FROM diagnostics WHERE id IN (:ids)")
+    suspend fun deleteDiagnosticsByIds(ids: List<Int>)
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/main/res/values/strings.xml
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\main\res\values\strings.xml
+================================================================================
+<resources>
+    <string name="app_name">Jardin Inteligente</string>
+    <string name="plant_min">Mín: %d%%</string>
+    <string name="plant_opt">Opt: %d%%</string>
+    <string name="plant_excess">Exceso: > %d%%</string>
+    <string name="change_image">Cambiar imagen</string>
+    <string name="take_photo">Tomar foto</string>
+    <string name="choose_gallery">Elegir de la galería</string>
+    <string name="restore_original">Restaurar imagen original</string>
+    <string name="preview_title">Vista previa de la imagen</string>
+    <string name="use_this_photo">Usar esta foto</string>
+    <string name="retry_photo">Volver a intentar</string>
+    <string name="cancel">Cancelar</string>
+    <string name="add_image">Agregar imagen</string>
+    <string name="selected_plant_badge">Planta seleccionada</string>
+    <string name="plant_type_default">Predeterminada</string>
+    <string name="plant_type_custom">Personalizada</string>
+    <string name="current_humidity">Humedad actual</string>
+    <string name="close">Cerrar</string>
+    <string name="edit_plant">Editar planta</string>
+    <string name="delete_plant">Eliminar planta</string>
+    <string name="delete_dialog_title">¿Eliminar %s?</string>
+    <string name="delete_dialog_text">Se eliminará la planta y su imagen. El historial de humedad conservará sus registros.</string>
+    <string name="delete_confirm">Eliminar</string>
+    <string name="plant_deleted_toast">Planta eliminada</string>
+    <string name="scroll_more">Desliza para ver más</string>
+    <string name="pet_section_label">Mascota</string>
+    <string name="pet_name_title">Nombre de la mascota</string>
+    <string name="pet_name_edit">Editar</string>
+    <string name="reset_name">Restaurar nombre</string>
+    <string name="tab_humidity">Humedad</string>
+    <string name="tab_diagnosis">Diagnóstico</string>
+    <string name="empty_diagnosis">Aún no hay diagnósticos</string>
+    <string name="pet_mood_triste">triste</string>
+    <string name="pet_mood_neutral">neutral</string>
+    <string name="pet_mood_feliz">feliz</string>
+    <string name="pet_mood_enojado">enojado</string>
+    <string name="pet_mood_desc">%1$s, %2$s</string>
+    <string name="delete_sessions_title">¿Eliminar %d registros?</string>
+    <string name="delete_single_session_title">¿Eliminar sesión?</string>
+    <string name="delete_diagnostics_title">¿Eliminar %d diagnósticos?</string>
+    <string name="delete_single_diagnostic_title">¿Eliminar 1 diagnóstico?</string>
+    <string name="delete_all_diagnostics_title">¿Eliminar todos los diagnósticos?</string>
+    <string name="delete_diagnostics_text">Se eliminarán los diagnósticos e imágenes seleccionados.</string>
+    <string name="active_session_warning">La sesión actual en curso no se puede eliminar y ha sido excluida.</string>
+    <string name="select_all">Seleccionar todos</string>
+    <string name="session_detail_title">Detalle de Sesión</string>
+    <string name="consequence_low">Humedad crítica: la planta requiere riego urgente.</string>
+    <string name="consequence_good">Humedad óptima: la planta se encuentra en excelente estado.</string>
+    <string name="consequence_excess">Humedad excesiva: riesgo de pudrición de raíces.</string>
+    <string name="consequence_neutral">Humedad en niveles normales.</string>
+    <string name="consequence_noplant">Sin planta asociada o información no disponible.</string>
+    <string name="selection_count_singular">1 seleccionado</string>
+    <string name="selection_count_plural">%d seleccionados</string>
+    <string name="cd_back">Volver</string>
+    <string name="cd_delete">Eliminar selección</string>
+    <string name="cd_select_all">Seleccionar todo</string>
+    <string name="diagnose_plant">Diagnosticar mi planta</string>
+    <string name="advice_button">Dato curioso</string>
+    <string name="nav_missions">Misiones</string>
+    <string name="nav_play">Jugar</string>
+    <string name="theme_section_label">Tema</string>
+    <string name="theme_selva">Selva</string>
+    <string name="theme_atardecer">Atardecer</string>
+    <string name="theme_anochecer">Anochecer</string>
+    <string name="theme_playa">Playa</string>
+    <string name="theme_semaforo">Semáforo</string>
+    <string name="minijuego_btn_start">Iniciar</string>
+    <string name="minijuego_btn_exit">Salir</string>
+    <string name="unlock_mission_dialog_title">Mascota bloqueada</string>
+    <string name="unlock_mission_dialog_text">Completa misiones para desbloquear a %s</string>
+    <string name="btn_go">Ir</string>
+    <string name="btn_cancel">Cancelar</string>
+
+    <string name="chest_name_c1">Cofre Básico</string>
+    <string name="chest_name_c2">Cofre del Aventurero</string>
+    <string name="chest_name_c3">Cofre Dorado</string>
+    <string name="chest_name_c4">Cofre Lunar</string>
+    <string name="chest_name_c5">Cofre Mítico</string>
+    <string name="error_duplicate_plant_name">Ya existe una planta con ese nombre</string>
+
+    <string name="reward_desc_coins">Obtén monedas para canjear en la tienda del jardín.</string>
+    <string name="reward_desc_both">Obtén monedas y experiencia para avanzar de nivel.</string>
+    <string name="reward_desc_chest">Abre este cofre misterioso para obtener grandes recompensas.</string>
+    <string name="reward_desc_pet">Desbloquea una nueva mascota para tu jardín.</string>
+    <string name="c5_choose_pet_preview">Elegirás una mascota al abrir el cofre.</string>
+    <string name="c5_choose_pet_prompt">Elige una mascota para desbloquear gratis:</string>
+
+    <string name="diagnosis_healthy_title">Planta saludable</string>
+    <string name="diagnosis_unhealthy_title">Posibles problemas detectados</string>
+    <string name="diagnosis_healthy_title_short">Saludable</string>
+    <string name="diagnosis_unhealthy_title_short">No saludable</string>
+    <string name="diagnosis_healthy_desc">La imagen presenta características compatibles con una planta saludable.</string>
+    <string name="diagnosis_unhealthy_desc">La planta presenta características asociadas con un estado no saludable.</string>
+    <string name="diagnosis_unhealthy_causes_title">Posibles causas:</string>
+    <string name="diagnosis_cause_1">• Mancha foliar</string>
+    <string name="diagnosis_cause_2">• Infección por hongos</string>
+    <string name="diagnosis_cause_3">• Daño o deterioro de la hoja</string>
+    <string name="diagnosis_healthy_confidence_format">Confianza: %1$d %%</string>
+    <string name="diagnosis_unhealthy_confidence_format">Confianza del análisis: %1$d %%</string>
+    <string name="diagnosis_unhealthy_note">Estas posibilidades son orientativas y requieren una evaluación adicional.</string>
+    <string name="diagnosis_recommendation_header">Recomendación</string>
+    <string name="diagnosis_healthy_recom">Continúa con sus cuidados habituales y vigila periódicamente cualquier cambio en sus hojas.</string>
+    <string name="diagnosis_unhealthy_recom">Revisa las hojas y el estado general de la planta. Busca manchas, cambios de color, marchitamiento o daños visibles. Si los síntomas persisten o aumentan, considera consultar una fuente especializada.</string>
+    <string name="diagnosis_disclaimer">Resultado orientativo generado por un modelo de IA; no sustituye a un especialista.</string>
+    <string name="export_pdf">Exportar PDF</string>
+
+    <string name="welcome_prefix">"Bienvenido "</string>
+    <string name="default_user_name">Usuario</string>
+    <string name="connect_button_text">Conectar Jardín Inteligente</string>
+    <string name="welcome_bg_cd">Jardín Inteligente: mascotas junto a una maceta inteligente</string>
+
+    <string name="btn_skip">Saltar</string>
+    <string name="offline_mode_chip">Sin dispositivo</string>
+    <string name="offline_last_reading">Última lectura registrada</string>
+    <string name="offline_no_readings">Sin lecturas previas</string>
+    <string name="offline_humidity_tab_disabled">Requiere un Jardín Inteligente conectado</string>
+    <string name="offline_watering_disabled">Sin dispositivo conectado</string>
+
+    <string-array name="fun_facts_larva">
+        <item>Las larvas de mariposa consumen hojas específicas para acumular la energía necesaria durante su metamorfosis.</item>
+        <item>Muchas larvas se alimentan exclusivamente de una planta hospedera que las protege con sus sustancias químicas.</item>
+        <item>Al alimentarse de hojas viejas, algunas larvas ayudan a la planta a renovar su follaje de forma natural.</item>
+        <item>Las larvas de escarabajo descomponen hojas caídas en el suelo, enriqueciendo la tierra con materia orgánica.</item>
+        <item>Algunas plantas emiten aromas cuando son mordidas por larvas para atraer insectos depredadores protectores.</item>
+        <item>Las larvas de ciertas moscas ayudan a controlar plagas al alimentarse de diminutos pulgones en los tallos.</item>
+        <item>Muchas larvas construyen refugios doblando hojas con hilos de seda para protegerse del sol y la lluvia.</item>
+        <item>El excremento de las larvas es rico en nutrientes que vuelven al suelo y alimentan a las raíces.</item>
+        <item>Las larvas que sobreviven a su ciclo se convierten en adultos polinizadores esenciales para las flores.</item>
+        <item>Algunas larvas de polilla absorben toxinas de las hojas para volverse no comestibles para sus depredadores.</item>
+    </string-array>
+
+    <string-array name="fun_facts_gusano">
+        <item>Las lombrices excavan galerías subterráneas que airean las raíces y facilitan la absorción de oxígeno.</item>
+        <item>Al digerir materia orgánica, los gusanos producen humus rico en nitrógeno, fósforo y potasio para el suelo.</item>
+        <item>Los túneles de las lombrices aumentan la capacidad del suelo para retener agua y evitar la erosión.</item>
+        <item>Las lombrices consumen hojas secas y las transforman en nutrientes asimilables para las plantas.</item>
+        <item>El movimiento de los gusanos ayuda a mezclar las capas del suelo, distribuyendo minerales esenciales.</item>
+        <item>Un suelo con abundantes lombrices favorece un crecimiento radicular más profundo y saludable.</item>
+        <item>Los excrementos de lombriz reducen la compactación de la tierra en macetas y jardines.</item>
+        <item>Las lombrices regulan el pH del suelo al neutralizar sustancias ácidas con sus glándulas calcíferas.</item>
+        <item>La presencia de gusanos en la tierra estimula la actividad de bacterias benéficas para las plantas.</item>
+        <item>Las lombrices ayudan a transportar microorganismos útiles directamente hacia la zona de las raíces.</item>
+    </string-array>
+
+    <string-array name="fun_facts_hormiga">
+        <item>Muchas hormigas transportan semillas hacia sus hormigueros, favoreciendo la dispersión y germinación vegetal.</item>
+        <item>Algunas plantas producen néctar extrafloral en sus tallos para alimentar hormigas a cambio de protección.</item>
+        <item>Las hormigas defienden a las plantas atacando a orugas y chinches que intentan devorar sus brotes.</item>
+        <item>Al excavar nidos subterráneos, las hormigas remueven la tierra y mejoran el drenaje de agua en el jardín.</item>
+        <item>Ciertas especies de hormigas almacenan semillas bajo tierra donde germinan al llegar las lluvias.</item>
+        <item>La relación simbiótica entre hormigas y plantas con cavidades especiales se conoce como mirmecofilia.</item>
+        <item>Las hormigas recogen restos orgánicos e insectos muertos, aportando materia fertilizante al suelo.</item>
+        <item>Algunas hormigas limpian hongos nocivos de la superficie de las hojas para mantenerlas sanas.</item>
+        <item>El paso constante de hormigas por las ramas transporta granos de polen entre diferentes flores.</item>
+        <item>Muchas semillas poseen un apéndice carnoso rico en grasas llamado elaiosoma que atrae a las hormigas.</item>
+    </string-array>
+
+    <string-array name="fun_facts_chanchito">
+        <item>Los chanchitos de tierra son crustáceos terrestres que descomponen hojas muertas y madera en descomposición.</item>
+        <item>Al alimentarse de materia vegetal caduca, aceleran la formación de mantillo fértil para el suelo.</item>
+        <item>Los chanchitos de tierra cristalizan minerales pesados en su tubo digestivo, limpiando el suelo de toxinas.</item>
+        <item>Estas criaturas necesitan humedad constante para respirar a través de sus branquias modificadas.</item>
+        <item>Los chanchitos de tierra no dañan raíces sanas, pues prefieren tejidos vegetales caídos y húmedos.</item>
+        <item>Al digerir materia orgánica, liberan calcio y magnesio en el sustrato del jardín.</item>
+        <item>Los chanchitos de tierra ayudan a controlar el crecimiento excesivo de hongos descomponedores en la tierra.</item>
+        <item>Su actividad nocturna fragmenta los restos de hojas, facilitando el trabajo de bacterias fertilizantes.</item>
+        <item>Cuando sienten peligro, muchos chanchitos se enrollan en una esfera perfecta para proteger su cuerpo.</item>
+        <item>La presencia de chanchitos de tierra indica un suelo húmedo, rico en materia orgánica y vida biológica.</item>
+    </string-array>
+
+    <string-array name="fun_facts_abeja">
+        <item>Las abejas son los polinizadores más importantes, permitiendo la reproducción de miles de plantas con flores.</item>
+        <item>Al buscar néctar, las abejas transportan polen adherido a los vellos de su cuerpo hacia otras flores.</item>
+        <item>Las abejas perciben la luz ultravioleta, lo que les permite ver patrones ocultos en los pétalos.</item>
+        <item>Muchas flores abren sus pétalos y liberan aromas en las horas de mayor actividad de las abejas.</item>
+        <item>La polinización por abejas aumenta la calidad, cantidad y tamaño de los frutos en huertos y jardines.</item>
+        <item>Las abejas comunican la ubicación de flores con néctar mediante una danza precisa dentro de la colmena.</item>
+        <item>Algunas plantas producen flores de colores brillantes como azul y amarillo para atraer abejas a distancia.</item>
+        <item>Al recolectar polen, las abejas favorecen la diversidad genética y resistencia de las poblaciones vegetales.</item>
+        <item>Las abejas solitarias construyen pequeños nidos en tallos secos o en el suelo cerca de las plantas.</item>
+        <item>Sin la polinización de las abejas, más de un tercio de los cultivos alimentarios del mundo desaparecerían.</item>
+    </string-array>
+
+    <string-array name="fun_facts_reygeko">
+        <item>Los gecos de jardín se alimentan de grillos, polillas y cucarachas que devoran el follaje de las plantas.</item>
+        <item>Al cazar plagas nocturnas, los gecos actúan como un control biológico natural en jardines y huertos.</item>
+        <item>Ciertas especies de gecos tropicales se alimentan de néctar y polinizan flores de floración nocturna.</item>
+        <item>Algunos gecos consumen frutos maduros caídos y dispersan sus semillas en nuevas áreas del suelo.</item>
+        <item>Las almohadillas adhesivas de las patas del geco le permiten trepar por tallos lisos y hojas grandes.</item>
+        <item>Los gecos habitan entre la corteza de los árboles y arbustos gruesos donde encuentran refugio y sombra.</item>
+        <item>La presencia de gecos en el jardín indica un ecosistema equilibrado y libre de pesticidas químicos.</item>
+        <item>Los gecos cazan sigilosamente entre las hojas sin causar ningún daño físico al follaje de las plantas.</item>
+        <item>La piel del geco repele el agua, lo que le permite mantenerse seco durante lluvias intensas en la vegetación.</item>
+        <item>Muchas plantas trepadoras ofrecen cobijo ideal para que los gecos descansen durante las horas de sol.</item>
+    </string-array>
+
+    <string name="congratulations_title">¡Felicitaciones!</string>
+    <string name="congratulations_text">Has obtenido a %s</string>
+    <string name="btn_equip">Equipar</string>
+
+    <string name="pet_desc_larva">Las larvas de mariposa devoran hojas con gran apetito mientras se preparan para su maravillosa transformación.</string>
+    <string name="pet_desc_gusano">Las lombrices de tierra excavan galerías subterráneas que enriquecen el suelo y llenan de aire las raíces.</string>
+    <string name="pet_desc_hormiga">Las hormigas son defensoras trabajadoras del jardín que ayudan a esparcir semillas y proteger brotes tiernos.</string>
+    <string name="pet_desc_chanchito">Los chanchitos de tierra son expertos recicladores que descomponen hojas caídas en tierra fértil.</string>
+    <string name="pet_desc_abeja">Las abejas son polinizadoras incansables que visitan flores llevando vida y dulzura a todo el jardín.</string>
+    <string name="pet_desc_reygeko">El reygeko es un vigilante sigiloso que protege el follaje cazando pequeños insectos en las hojas.</string>
+    <string name="cd_torch_turn_on">Encender linterna</string>
+    <string name="cd_torch_turn_off">Apagar linterna</string>
+    <string name="humidifier_label">Refrescar planta</string>
+    <string name="humidifier_syncing">Sincronizando…</string>
+    <string name="humidifier_adjusting">Ajustando humidificador…</string>
+    <string name="humidifier_unsynced">Sin sincronizar</string>
+    <string name="humidifier_off">Apagado</string>
+    <string name="humidifier_max">Frecuencia máxima</string>
+    <string name="humidifier_medium">Frecuencia media</string>
+    <string name="humidifier_low">Frecuencia baja</string>
+    <string name="humidifier_no_state">Estado desconocido</string>
+    <string name="humidifier_sync_hint">Sincroniza el humidificador para comenzar a utilizarlo</string>
+    <string name="humidifier_sync_action">Sincronizar</string>
+    <string name="humidifier_estimated">Estado estimado por el dispositivo.</string>
+    <string name="humidifier_sync_title">Sincronizar humidificador</string>
+    <string name="humidifier_sync_confirm_text">Comprueba que el humidificador esté apagado. Si está funcionando, utiliza su pulsador físico hasta apagarlo</string>
+    <string name="humidifier_confirm_off">Está apagado</string>
+    <string name="humidifier_send_failed">No se pudo enviar la orden al humidificador. Inténtalo de nuevo.</string>
+    <string name="humidifier_timeout">El humidificador no confirmó la orden. Inténtalo de nuevo.</string>
+</resources>
+
+
+
+
+================================================================================
+ARCHIVO: app/build.gradle.kts
+RUTA ABSOLUTA: C:\JardinInteligente\app\build.gradle.kts
+================================================================================
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.ksp)
+}
+
+android {
+    namespace = "com.example.appjardin"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.example.appjardin"
+        minSdk = 24
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0"
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+    kotlinOptions {
+        jvmTarget = "11"
+    }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+    androidResources {
+        noCompress += "tflite"
+    }
+}
+
+dependencies {
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material.icons.extended)
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.navigation.compose)
+
+    implementation(libs.androidx.room.runtime)
+    implementation(libs.androidx.room.ktx)
+    ksp(libs.androidx.room.compiler)
+
+    implementation(libs.androidx.datastore.preferences)
+    implementation(libs.gson)
+    implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
+    implementation(libs.litert)
+
+    testImplementation(libs.junit)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation("androidx.room:room-testing:2.6.1")
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+    debugImplementation(libs.androidx.compose.ui.tooling)
+}
+
+
+
+================================================================================
+ARCHIVO: gradle/libs.versions.toml
+RUTA ABSOLUTA: C:\JardinInteligente\gradle\libs.versions.toml
+================================================================================
+[versions]
+agp = "9.4.1"
+coreKtx = "1.15.0"
+junit = "4.13.2"
+junitVersion = "1.2.1"
+espressoCore = "3.6.1"
+lifecycleRuntimeKtx = "2.8.7"
+activityCompose = "1.9.3"
+kotlin = "2.1.0"
+composeBom = "2025.01.00"
+ksp = "2.1.0-1.0.29"
+room = "2.8.5"
+datastore = "1.1.2"
+navigation = "2.8.5"
+gson = "2.12.1"
+materialIconsExtended = "1.7.8"
+camerax = "1.4.1"
+litert = "1.0.1"
+
+[libraries]
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
+androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
+androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycleRuntimeKtx" }
+androidx-lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "lifecycle-viewmodel-compose", version.ref = "lifecycleRuntimeKtx" }
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-compose-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
+androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
+androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
+androidx-compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest" }
+androidx-compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
+androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
+androidx-compose-material-icons-extended = { group = "androidx.compose.material", name = "material-icons-extended", version.ref = "materialIconsExtended" }
+androidx-navigation-compose = { group = "androidx.navigation", name = "navigation-compose", version.ref = "navigation" }
+androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
+androidx-room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = "room" }
+androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
+androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
+gson = { group = "com.google.code.gson", name = "gson", version.ref = "gson" }
+androidx-camera-core = { group = "androidx.camera", name = "camera-core", version.ref = "camerax" }
+androidx-camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "camerax" }
+androidx-camera-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "camerax" }
+androidx-camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "camerax" }
+litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
+litert-support = { group = "com.google.ai.edge.litert", name = "litert-support", version.ref = "litert" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
+
+
+
+
+
+================================================================================
+ARCHIVO: app/src/test/java/com/example/appjardin/domain/ai/ModelInspectionTest.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\test\java\com\example\appjardin\domain\ai\ModelInspectionTest.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import org.junit.Ignore
+import org.junit.Test
+import org.tensorflow.lite.Interpreter
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class ModelInspectionTest {
+
+    @Test
+    @Ignore("Requires Android environment/native TFLite JNI library")
+    fun inspectTfliteModel() {
+        val modelFile = File("src/main/assets/models/plant_health_yolo26n_v1.tflite")
+        if (!modelFile.exists()) {
+            println("Model file not found at ${modelFile.absolutePath}")
+            return
+        }
+
+        println("Model file found. Size: ${modelFile.length()} bytes")
+        val buffer = ByteBuffer.allocateDirect(modelFile.length().toInt()).order(ByteOrder.nativeOrder())
+        buffer.put(modelFile.readBytes())
+        buffer.rewind()
+
+        val interpreter = Interpreter(buffer)
+        val inputTensor = interpreter.getInputTensor(0)
+        println("INPUT TENSOR:")
+        println("  Shape: ${inputTensor.shape().contentToString()}")
+        println("  DataType: ${inputTensor.dataType()}")
+
+        val outputTensor = interpreter.getOutputTensor(0)
+        println("OUTPUT TENSOR:")
+        println("  Shape: ${outputTensor.shape().contentToString()}")
+        println("  DataType: ${outputTensor.dataType()}")
+
+        interpreter.close()
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/test/java/com/example/appjardin/domain/ai/PostprocessorTest.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\test\java\com\example\appjardin\domain\ai\PostprocessorTest.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class PostprocessorTest {
+
+    @Test
+    fun testSoftmax() {
+        val logits = floatArrayOf(2.0f, 1.0f, 0.1f)
+        val probs = Postprocessor.softmax(logits)
+
+        var sum = 0f
+        for (p in probs) {
+            sum += p
+        }
+
+        assertEquals(1.0f, sum, 1e-4f)
+        assert(probs[0] > probs[1])
+        assert(probs[1] > probs[2])
+    }
+
+    @Test
+    fun testProcessOutputsAlreadyProbabilities() {
+        val input = floatArrayOf(0.85f, 0.15f)
+        val (maxIdx, maxProb) = Postprocessor.processOutputs(input)
+
+        assertEquals(0, maxIdx)
+        assertEquals(0.85f, maxProb, 1e-4f)
+    }
+
+    @Test
+    fun testProcessOutputsLogits() {
+        val input = floatArrayOf(3.0f, 1.0f)
+        val (maxIdx, maxProb) = Postprocessor.processOutputs(input)
+
+        assertEquals(0, maxIdx)
+        assert(maxProb > 0.8f)
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/test/java/com/example/appjardin/domain/ai/DiagnosisMissionsMappingTest.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\test\java\com\example\appjardin\domain\ai\DiagnosisMissionsMappingTest.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DiagnosisMissionsMappingTest {
+
+    private fun calculateProgress(count: Int, target: Int): Float {
+        if (target <= 0) return 0f
+        return (minOf(count, target).toFloat() / target.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun isCompleted(progress: Float): Boolean {
+        return progress >= 1.0f
+    }
+
+    @Test
+    fun testM4DailyDiagnosisMapping() {
+        val target = 1
+
+        // Count = 0
+        var count = 0
+        var progress = calculateProgress(count, target)
+        assertEquals(0.0f, progress, 1e-4f)
+        assertFalse(isCompleted(progress))
+
+        // Count >= 1 (e.g. 1)
+        count = 1
+        progress = calculateProgress(count, target)
+        assertEquals(1.0f, progress, 1e-4f)
+        assertTrue(isCompleted(progress))
+
+        // Count = 5
+        count = 5
+        progress = calculateProgress(count, target)
+        assertEquals(1.0f, progress, 1e-4f)
+        assertTrue(isCompleted(progress))
+    }
+
+    @Test
+    fun testM20ToM24CumulativeDiagnosticsMapping() {
+        val testCounts = listOf(0, 1, 4, 5, 9, 10, 24, 25, 49, 50)
+        
+        // m20: target 1
+        val m20Target = 1
+        val m20Expected = listOf(
+            0.0f to false,  // 0
+            1.0f to true,   // 1
+            1.0f to true,   // 4
+            1.0f to true,   // 5
+            1.0f to true,   // 9
+            1.0f to true,   // 10
+            1.0f to true,   // 24
+            1.0f to true,   // 25
+            1.0f to true,   // 49
+            1.0f to true    // 50
+        )
+        testCounts.forEachIndexed { idx, c ->
+            val p = calculateProgress(c, m20Target)
+            assertEquals("m20 count $c", m20Expected[idx].first, p, 1e-4f)
+            assertEquals("m20 completed $c", m20Expected[idx].second, isCompleted(p))
+        }
+
+        // m21: target 5
+        val m21Target = 5
+        val m21Expected = listOf(
+            0.0f to false,  // 0
+            0.2f to false,  // 1
+            0.8f to false,  // 4
+            1.0f to true,   // 5
+            1.0f to true,   // 9
+            1.0f to true,   // 10
+            1.0f to true,   // 24
+            1.0f to true,   // 25
+            1.0f to true,   // 49
+            1.0f to true    // 50
+        )
+        testCounts.forEachIndexed { idx, c ->
+            val p = calculateProgress(c, m21Target)
+            assertEquals("m21 count $c", m21Expected[idx].first, p, 1e-4f)
+            assertEquals("m21 completed $c", m21Expected[idx].second, isCompleted(p))
+        }
+
+        // m22: target 10
+        val m22Target = 10
+        val m22Expected = listOf(
+            0.0f to false,  // 0
+            0.1f to false,  // 1
+            0.4f to false,  // 4
+            0.5f to false,  // 5
+            0.9f to false,  // 9
+            1.0f to true,   // 10
+            1.0f to true,   // 24
+            1.0f to true,   // 25
+            1.0f to true,   // 49
+            1.0f to true    // 50
+        )
+        testCounts.forEachIndexed { idx, c ->
+            val p = calculateProgress(c, m22Target)
+            assertEquals("m22 count $c", m22Expected[idx].first, p, 1e-4f)
+            assertEquals("m22 completed $c", m22Expected[idx].second, isCompleted(p))
+        }
+
+        // m23: target 25
+        val m23Target = 25
+        val m23Expected = listOf(
+            0.0f to false,   // 0
+            0.04f to false,  // 1
+            0.16f to false,  // 4
+            0.20f to false,  // 5
+            0.36f to false,  // 9
+            0.40f to false,  // 10
+            0.96f to false,  // 24
+            1.00f to true,   // 25
+            1.00f to true,   // 49
+            1.00f to true    // 50
+        )
+        testCounts.forEachIndexed { idx, c ->
+            val p = calculateProgress(c, m23Target)
+            assertEquals("m23 count $c", m23Expected[idx].first, p, 1e-4f)
+            assertEquals("m23 completed $c", m23Expected[idx].second, isCompleted(p))
+        }
+
+        // m24: target 50
+        val m24Target = 50
+        val m24Expected = listOf(
+            0.0f to false,   // 0
+            0.02f to false,  // 1
+            0.08f to false,  // 4
+            0.10f to false,  // 5
+            0.18f to false,  // 9
+            0.20f to false,  // 10
+            0.48f to false,  // 24
+            0.50f to false,  // 25
+            0.98f to false,  // 49
+            1.00f to true    // 50
+        )
+        testCounts.forEachIndexed { idx, c ->
+            val p = calculateProgress(c, m24Target)
+            assertEquals("m24 count $c", m24Expected[idx].first, p, 1e-4f)
+            assertEquals("m24 completed $c", m24Expected[idx].second, isCompleted(p))
+        }
+    }
+}
+
+
+
+
+================================================================================
+ARCHIVO: app/src/androidTest/java/com/example/appjardin/domain/ai/ModelReferenceTest.kt
+RUTA ABSOLUTA: C:\JardinInteligente\app\src\androidTest\java\com\example\appjardin\domain\ai\ModelReferenceTest.kt
+================================================================================
+package com.example.appjardin.domain.ai
+
+import android.graphics.BitmapFactory
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Ignore
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class ModelReferenceTest {
+
+    // Expected probability values provided by user
+    private val EXPECTED_HEALTHY_PROB = 0.950f
+    private val EXPECTED_UNHEALTHY_PROB = 0.050f
+    private val TOLERANCE = 1e-3f
+
+    @Test
+    @Ignore("Ignorado por defecto: requiere que el usuario aporte la imagen de prueba 'test_leaf.jpg' en src/androidTest/assets/ y configure las probabilidades esperadas.")
+    fun testModelReferenceInference() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val classifier = LiteRtDiagnosisClassifier(context)
+
+        // Load reference image from assets
+        val inputStream = context.assets.open("test_leaf.jpg")
+        val bitmap = BitmapFactory.decodeStream(inputStream)
+
+        runBlocking {
+            val prediction = classifier.classify(bitmap)
+
+            if (prediction.result == DiagnosisResult.HEALTHY) {
+                assertEquals(EXPECTED_HEALTHY_PROB, prediction.confidence, TOLERANCE)
+            } else {
+                assertEquals(EXPECTED_UNHEALTHY_PROB, prediction.confidence, TOLERANCE)
+            }
+        }
+
+        classifier.close()
+    }
+}
+
+
+

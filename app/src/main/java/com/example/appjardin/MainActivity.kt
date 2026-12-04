@@ -326,7 +326,7 @@ fun MainAppContent(
     val currentRoute = navBackStackEntry?.destination?.route ?: "main"
 
     val barColors = remember(selectedTheme, currentRoute, activeColor) {
-        computeBottomBarColors(selectedTheme, currentRoute, activeColor)
+        computeBottomBarColors(selectedTheme, currentRoute, if (currentRoute == "main") ColorVerdeAlegre else activeColor)
     }
 
     Scaffold(
@@ -471,7 +471,8 @@ fun MainAppContent(
                     MainScreen(
                         viewModel = viewModel,
                         onNavigateToSettings = { bottomNavController.navigate("settings") },
-                        onNavigateToDiagnosisScanner = onNavigateToDiagnosisScanner
+                        onNavigateToDiagnosisScanner = onNavigateToDiagnosisScanner,
+                        onNavigateToScan = onNavigateToScan
                     )
                 }
                 composable("missions") { 

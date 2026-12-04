@@ -19,6 +19,9 @@ interface PlantDao {
     @Query("SELECT * FROM plants WHERE id = :id LIMIT 1")
     suspend fun getPlantById(id: Int): PlantEntity?
 
+    @Query("SELECT * FROM plants WHERE id = :id LIMIT 1")
+    fun observePlantById(id: Int): Flow<PlantEntity?>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPlant(plant: PlantEntity): Long
 

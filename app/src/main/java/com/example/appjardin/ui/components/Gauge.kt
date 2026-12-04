@@ -21,11 +21,11 @@ import com.example.appjardin.ui.theme.DarkText
 
 @Composable
 fun CircularGauge(
-    percentage: Float,
+    percentage: Float?,
     stateColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val animatedPercentage by animateFloatAsState(targetValue = percentage, label = "ProgressAnimation")
+    val animatedPercentage by animateFloatAsState(targetValue = percentage ?: 0f, label = "ProgressAnimation")
     
     Box(
         modifier = modifier,
@@ -60,8 +60,8 @@ fun CircularGauge(
         
         // Percentage centered inside semicircle (-20% from 42sp -> 34sp)
         Text(
-            text = "${animatedPercentage.toInt()}%",
-            fontSize = 34.sp,
+            text = if (percentage == null) "-- %" else "${animatedPercentage.toInt()}%",
+            fontSize = 26.sp,
             fontWeight = FontWeight.Bold,
             color = DarkText,
             modifier = Modifier.align(Alignment.Center)

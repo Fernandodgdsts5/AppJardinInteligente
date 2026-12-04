@@ -7,12 +7,19 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.appjardin.BuildConfig
+import com.example.appjardin.R
+import com.example.appjardin.model.HumidifierOperation
+import com.example.appjardin.model.PendingHumidifierOperation
+import com.example.appjardin.model.ReceivedTelemetry
+import com.example.appjardin.model.TelemetryPosition
 import com.example.appjardin.ble.BleManager
 import com.example.appjardin.data.Repository
 import com.example.appjardin.data.local.PlantEntity
 import com.example.appjardin.data.local.SessionEntity
 import com.example.appjardin.model.AppTheme
 import com.example.appjardin.model.Config
+import com.example.appjardin.model.canRequestPump
+import com.example.appjardin.model.sensorReading
 import com.example.appjardin.model.MoistureState
 import com.example.appjardin.model.Pet
 import com.example.appjardin.model.RewardType
@@ -32,6 +39,17 @@ enum class ConnectionMode {
     CONNECTED,
     OFFLINE
 }
+
+internal data class IrrigationConfigUpdate(val session: Long, val plantId: Int, val config: Config)
+
+internal fun irrigationConfigUpdates(
+    selectedPlant: Flow<PlantEntity?>,
+    readySession: Flow<Long?>,
+    mode: Flow<ConnectionMode>
+): Flow<IrrigationConfigUpdate?> = combine(selectedPlant, readySession, mode) { plant, session, currentMode ->
+    if (plant == null || session == null || currentMode == ConnectionMode.OFFLINE) null
+    else IrrigationConfigUpdate(session, plant.id, Config(plant.humedadMinima, plant.humedadBuena, plant.humedadExceso))
+}.distinctUntilChanged()
 
 @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 class GardenViewModel(application: Application) : AndroidViewModel(application) {
@@ -173,7 +191,20 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     private val _isDiagnosisSelectionMode = MutableStateFlow<Boolean>(false)
     val isDiagnosisSelectionMode: StateFlow<Boolean> = _isDiagnosisSelectionMode
 
-    val telemetry = bleManager.telemetry
+    private val _telemetry = MutableStateFlow<com.example.appjardin.model.Telemetry?>(null)
+    val telemetry: StateFlow<com.example.appjardin.model.Telemetry?> = _telemetry
+    private var pumpRequestId = 0
+    private var latestFrame: ReceivedTelemetry? = null
+    private var humidifierRequest: PendingHumidifierOperation? = null
+    private val _pumpPending = MutableStateFlow<Boolean?>(null)
+    val pumpPending: StateFlow<Boolean?> = _pumpPending
+    private val _humidifierPending = MutableStateFlow<HumidifierOperation?>(null)
+    val humidifierPending = _humidifierPending.asStateFlow()
+    private val _humidifierError = MutableStateFlow<Int?>(null)
+    val humidifierError = _humidifierError.asStateFlow()
+    private val _actuatorMessage = MutableStateFlow<String?>(null)
+    val actuatorMessage: StateFlow<String?> = _actuatorMessage
+    val negotiatedMtu = bleManager.negotiatedMtu
     val connectionState = bleManager.connectionState
     val discoveredDevices = bleManager.discoveredDevices
     val isScanning = bleManager.isScanning
@@ -191,13 +222,14 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     fun skipToOfflineMode() {
         bleManager.stopScan()
         bleManager.disconnect()
-        _connectionMode.value = ConnectionMode.OFFLINE
+        setConnectionMode(ConnectionMode.OFFLINE)
         isRecordingSession = false
         waitingForFirstTelemetry = false
     }
 
     fun setConnectionMode(mode: ConnectionMode) {
         _connectionMode.value = mode
+        if (mode == ConnectionMode.OFFLINE) clearHumidifierSession()
     }
 
     val activeSessionId: StateFlow<Int?> = combine(connectionState, allSessions) { state, sessions ->
@@ -219,6 +251,62 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     private var sessionMaxHumidity: Float = 0f
 
     init {
+        viewModelScope.launch {
+            var expiry: kotlinx.coroutines.Job? = null
+            bleManager.telemetry.collect { frame ->
+                if (frame != null && !bleManager.isCurrentSession(frame.position)) return@collect
+                expiry?.cancel()
+                val value = frame?.value
+                if (connectionState.value != BluetoothProfile.STATE_CONNECTED || frame == null || value == null) {
+                    _telemetry.value = null
+                    _pumpPending.value = null
+                    clearHumidifierSession()
+                } else {
+                    if (latestFrame?.position?.session != frame.position.session) clearHumidifierSession()
+                    latestFrame = frame
+                    _telemetry.value = value
+                    if (BuildConfig.DEBUG) {
+                        val soil = sensorReading(value.humedad, value.sensorSueloOk, 0f..100f)
+                        val temperature = sensorReading(value.tempAmbiente, value.sensorDhtOk, -40f..80f)
+                        val ambient = sensorReading(value.humAmbiente, value.sensorDhtOk, 0f..100f)
+                        Log.d("GardenViewModel", "Telemetry published: soil=${value.humedad} (${soil.status}), " +
+                            "temperature=${value.tempAmbiente} (${temperature.status}), ambient=${value.humAmbiente} (${ambient.status}), " +
+                            "sensorSueloOk=${value.sensorSueloOk}, sensorDhtOk=${value.sensorDhtOk}, configOk=${value.configOk}")
+                    }
+                    if (_actuatorMessage.value?.startsWith("Sin telemetría reciente") == true) _actuatorMessage.value = null
+                    if (_pumpPending.value != null && value.bomba == _pumpPending.value) {
+                        if (_pumpPending.value == true) {
+                            viewModelScope.launch(Dispatchers.IO) {
+                                repository.recordDailyAction("manual_watering", getTodayStr())
+                                repository.incrementManualWaterings()
+                            }
+                        }
+                        _pumpPending.value = null
+                    }
+                    if (_connectionMode.value != ConnectionMode.OFFLINE &&
+                        humidifierRequest?.isConfirmedBy(frame) == true) finishHumidifierRequest()
+                    expiry = launch {
+                        delay(6000)
+                        if (BuildConfig.DEBUG) Log.d("GardenViewModel", "Telemetry expired after 6000 ms")
+                        _telemetry.value = null
+                        _pumpPending.value = null
+                        clearHumidifierSession()
+                        _actuatorMessage.value = "Sin telemetría reciente. Comprueba el enlace y el MTU BLE."
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            connectionState.collect { state ->
+                if (BuildConfig.DEBUG) Log.d("GardenViewModel", if (state == BluetoothProfile.STATE_CONNECTED)
+                    "GATT connected; waiting for telemetry" else "Telemetry unavailable; GATT state=$state")
+                if (state != BluetoothProfile.STATE_CONNECTED) {
+                    _telemetry.value = null
+                    _pumpPending.value = null
+                    clearHumidifierSession()
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO + exceptionHandler) {
             val corrected = repository.initializeGameOnStartup()
             Log.d("GardenViewModel", "Startup sanitization correction count: $corrected")
@@ -230,35 +318,36 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         
-        viewModelScope.launch(Dispatchers.IO + exceptionHandler) {
+        viewModelScope.launch(exceptionHandler) {
             repository.selectedPlantIdFlow
-                .catch { Log.e("GardenViewModel", "Error reading plant id", it); emit(-1) }
-                .collect { id ->
-                    if (id != -1) {
-                        val plant = repository.getPlantById(id)
-                        _selectedPlant.value = plant
-                        plant?.let {
-                            val config = Config(it.humedadMinima, it.humedadBuena, it.humedadExceso)
-                            bleManager.writeConfig(config)
-                        }
-                    } else {
-                        _selectedPlant.value = null
+                .distinctUntilChanged()
+                .flatMapLatest { id ->
+                    if (id == -1) flowOf(null)
+                    else repository.observePlantById(id).onStart { emit(null) }
+                }
+                .catch { Log.e("GardenViewModel", "Error observing selected plant", it); emit(null) }
+                .collect { _selectedPlant.value = it }
+        }
+
+        viewModelScope.launch(exceptionHandler) {
+            irrigationConfigUpdates(selectedPlant, bleManager.configurationSession, connectionMode)
+                .collectLatest { update ->
+                    if (update == null) return@collectLatest
+                    // Retry a rejected GATT initiation, never a write already accepted by GATT.
+                    repeat(5) { attempt ->
+                        if (attempt > 0) delay(200)
+                        if (bleManager.writeConfig(update.session, update.config)) return@collectLatest
                     }
+                    Log.w("GardenViewModel", "Could not send irrigation thresholds for plant ${update.plantId}")
                 }
         }
 
         viewModelScope.launch(Dispatchers.IO + exceptionHandler) {
             connectionState.collect { state ->
-                val plant = _selectedPlant.value
                 if (state == BluetoothProfile.STATE_CONNECTED) {
+                    waitingForFirstTelemetry = true
                     repository.setBleConnectedOnce()
                     _pumpOn.value = false
-                    plant?.let {
-                        val config = Config(it.humedadMinima, it.humedadBuena, it.humedadExceso)
-                        delay(1000L)
-                        bleManager.writeConfig(config)
-                        waitingForFirstTelemetry = true
-                    }
                 } else if (state == BluetoothProfile.STATE_DISCONNECTED) {
                     _pumpOn.value = false
                     if (isRecordingSession) {
@@ -276,10 +365,9 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
                     return@collect
                 }
                 val prevOptimistic = _pumpOn.value
-                _pumpOn.value = tele.bomba
-                lastKnownHumidity = tele.humedad
-                
-                val h = tele.humedad
+                tele.bomba?.let { _pumpOn.value = it }
+                val h = tele.humedad?.takeIf { tele.sensorSueloOk == true && it.isFinite() && it in 0f..100f } ?: return@collect
+                lastKnownHumidity = h
                 val plant = _selectedPlant.value
                 if (h in 0f..100f) {
                     if (h < appStartMinHumidity) {
@@ -298,7 +386,7 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
                 Log.d("JardinBLE", "bomba optimista=$prevOptimistic vs bomba real telemetría=${tele.bomba}, humedad=${tele.humedad}")
                 
                 if (plant != null && waitingForFirstTelemetry) {
-                    repository.recordSessionStart(plant.id, plant.name, tele.humedad, appStartMinHumidity, sessionMaxHumidity)
+                    repository.recordSessionStart(plant.id, plant.name, h, appStartMinHumidity, sessionMaxHumidity)
                     waitingForFirstTelemetry = false
                     isRecordingSession = true
                 }
@@ -419,9 +507,7 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
 
     suspend fun updatePlant(plant: PlantEntity, newImagePath: String?): Boolean {
         val success = repository.updatePlant(plant, newImagePath)
-        if (success) {
-            repository.incrementThresholdEdits()
-        }
+        if (success) repository.incrementThresholdEdits()
         return success
     }
 
@@ -555,26 +641,69 @@ class GardenViewModel(application: Application) : AndroidViewModel(application) 
     }
     
     fun togglePump(turnOn: Boolean) {
-        if (_connectionMode.value == ConnectionMode.OFFLINE) return
-        val isConnected = connectionState.value == BluetoothProfile.STATE_CONNECTED
-        val plant = selectedPlant.value
-        val isExcess = plant != null && lastKnownHumidity > plant.humedadExceso
+        val frame = latestFrame ?: return
+        if (connectionMode.value == ConnectionMode.OFFLINE || pumpPending.value != null ||
+            !bleManager.isCurrentSession(frame.position) ||
+            !frame.value.canRequestPump(turnOn, selectedPlant.value?.humedadExceso)) return
+        requestPump(turnOn, frame.position)
+    }
 
-        if (turnOn) {
-            if (!isConnected || isExcess) {
-                return
+    fun synchronizeHumidifier() = requestHumidifier(HumidifierOperation.SYNC)
+
+    fun toggleHumidifier(turnOn: Boolean) =
+        requestHumidifier(if (turnOn) HumidifierOperation.TURN_ON else HumidifierOperation.TURN_OFF)
+
+    private fun requestHumidifier(operation: HumidifierOperation) {
+        val frame = latestFrame ?: return
+        if (_connectionMode.value == ConnectionMode.OFFLINE || humidifierRequest != null ||
+            !bleManager.isCurrentSession(frame.position) ||
+            !operation.canStart(frame.value.humidificadorState, frame.value.humidificadorBusy)) return
+
+        _humidifierError.value = null
+        val sentAfter = bleManager.sendHumidifierCommand(operation, frame.position)
+        if (sentAfter == null) {
+            _humidifierError.value = R.string.humidifier_send_failed
+            return
+        }
+        val request = PendingHumidifierOperation(operation, sentAfter)
+        humidifierRequest = request
+        _humidifierPending.value = operation
+        viewModelScope.launch {
+            delay(10_000)
+            if (humidifierRequest === request) {
+                finishHumidifierRequest()
+                _humidifierError.value = R.string.humidifier_timeout
             }
-            _pumpOn.value = true
-            Log.d("JardinBLE", "Enviando comando: regar")
-            viewModelScope.launch(Dispatchers.IO + exceptionHandler) {
-                repository.recordDailyAction("manual_watering", getTodayStr())
-                repository.incrementManualWaterings()
+        }
+    }
+
+    private fun finishHumidifierRequest() {
+        humidifierRequest = null
+        _humidifierPending.value = null
+    }
+
+    private fun clearHumidifierSession() {
+        latestFrame = null
+        finishHumidifierRequest()
+        _humidifierError.value = null
+    }
+
+    private fun requestPump(turnOn: Boolean, observed: TelemetryPosition) {
+        if (!bleManager.sendPumpCommand(turnOn, observed)) {
+            _actuatorMessage.value = "No se pudo enviar el comando."
+            return
+        }
+        val pending = _pumpPending
+        val requestId = ++pumpRequestId
+        fun isCurrent() = requestId == pumpRequestId
+        pending.value = turnOn
+        _actuatorMessage.value = null
+        viewModelScope.launch {
+            delay(10000)
+            if (isCurrent() && pending.value == turnOn) {
+                pending.value = null
+                _actuatorMessage.value = "No se confirmó el cambio; el dispositivo pudo rechazarlo."
             }
-            bleManager.sendWateringAction("regar")
-        } else {
-            _pumpOn.value = false
-            Log.d("JardinBLE", "Enviando comando: detener")
-            bleManager.sendWateringAction("detener")
         }
     }
 

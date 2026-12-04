@@ -160,14 +160,7 @@ class Repository(private val context: Context) {
         }
     }
 
-    suspend fun getPlantById(id: Int): PlantEntity? = withContext(Dispatchers.IO) {
-        try {
-            plantDao.getPlantById(id)
-        } catch (e: Exception) {
-            Log.e("Repository", "Error getting plant by id", e)
-            null
-        }
-    }
+    fun observePlantById(id: Int): Flow<PlantEntity?> = plantDao.observePlantById(id)
 
     fun normalizePlantName(name: String): String {
         val normalized = Normalizer.normalize(name, Normalizer.Form.NFD)

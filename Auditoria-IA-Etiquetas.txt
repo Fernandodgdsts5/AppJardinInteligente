@@ -1,0 +1,24 @@
+================================================================================
+TABLA COMPLETA DE CLASES Y ETIQUETAS DEL MODELO DE DIAGNÓSTICO
+================================================================================
+
+Cantidad total de clases: 2 clases
+Formato de ordenamiento: Índice base 0
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ÍNDICE | ETIQUETA ORIGINAL | NOMBRE MOSTRADO EN ANDROID | DESCRIPCIÓN MOSTRADA AL USUARIO                                         | RECOMENDACIÓN Y ACCIONES ASOCIADAS
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+0      | HEALTHY           | Planta saludable           | La imagen presenta características compatibles con una planta saludable. | Continúa con sus cuidados habituales y vigila periódicamente cualquier cambio en sus hojas.
+-------+-------------------+----------------------------+-------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------
+1      | UNHEALTHY         | Posibles problemas         | La planta presenta características asociadas con un estado no saludable.| Revisa las hojas y el estado general de la planta. Busca manchas, cambios de color, marchitamiento o daños visibles. Si los...
+       |                   | detectados                 | Posibles causas:                                                        |
+       |                   |                            | • Mancha foliar                                                         |
+       |                   |                            | • Infección por hongos                                                  |
+       |                   |                            | • Daño o deterioro de la hoja                                           |
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+Mapeo exacto en código Kotlin (DiagnosisModelConfig.kt):
+CLASS_MAP = mapOf(
+    0 to DiagnosisResult.HEALTHY,
+    1 to DiagnosisResult.UNHEALTHY
+)

@@ -14,6 +14,9 @@ import com.example.appjardin.BuildConfig
 import com.example.appjardin.model.ActionCommand
 import com.example.appjardin.model.Config
 import com.example.appjardin.model.Telemetry
+import com.example.appjardin.model.HumidifierOperation
+import com.example.appjardin.model.ReceivedTelemetry
+import com.example.appjardin.model.TelemetryPosition
 import com.google.gson.Gson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,7 +34,11 @@ class BleManager(private val context: Context) {
     val bluetoothAdapter: BluetoothAdapter? get() = bluetoothManager?.adapter
     private val bleScanner: BluetoothLeScanner? get() = bluetoothAdapter?.bluetoothLeScanner
     
-    private var bluetoothGatt: BluetoothGatt? = null
+    @Volatile private var bluetoothGatt: BluetoothGatt? = null
+    private val sessionLock = Any()
+    private var session = 0L
+    private var sequence = 0L
+    private var publishedSequence = 0L
     private val bleScope = CoroutineScope(Dispatchers.IO)
 
     private val _isScanning = MutableStateFlow(false)
@@ -40,14 +47,18 @@ class BleManager(private val context: Context) {
     private val _discoveredDevices = MutableStateFlow<List<BluetoothDevice>>(emptyList())
     val discoveredDevices: StateFlow<List<BluetoothDevice>> = _discoveredDevices
 
-    private val _telemetry = MutableSharedFlow<Telemetry?>(
+    private val _telemetry = MutableSharedFlow<ReceivedTelemetry?>(
         replay = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
-    val telemetry: SharedFlow<Telemetry?> = _telemetry.asSharedFlow()
+    internal val telemetry: SharedFlow<ReceivedTelemetry?> = _telemetry.asSharedFlow()
 
     private val _connectionState = MutableStateFlow(BluetoothProfile.STATE_DISCONNECTED)
     val connectionState: StateFlow<Int> = _connectionState
+    private val _configurationSession = MutableStateFlow<Long?>(null)
+    internal val configurationSession: StateFlow<Long?> = _configurationSession
+    private val _negotiatedMtu = MutableStateFlow(23)
+    val negotiatedMtu: StateFlow<Int> = _negotiatedMtu
 
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("4fafc201-1fb5-459e-8fcc-c5c9c331914b")
@@ -94,7 +105,16 @@ class BleManager(private val context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             bleScope.launch {
-                _connectionState.value = newState
+                synchronized(sessionLock) {
+                    if (gatt !== bluetoothGatt) return@launch
+                    if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        _telemetry.tryEmit(null)
+                        _negotiatedMtu.value = 23
+                        closeGatt()
+                        return@launch
+                    }
+                    _connectionState.value = newState
+                }
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     try {
                         if (hasBlePermissions()) {
@@ -108,13 +128,12 @@ class BleManager(private val context: Context) {
                     } catch (e: SecurityException) {
                         Log.e("BleManager", "SecurityException discovering services", e)
                     }
-                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                    closeGatt()
                 }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            _negotiatedMtu.value = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
             Log.d("BleManager", "MTU changed to $mtu (status: $status)")
             try {
                 if (hasBlePermissions()) {
@@ -159,6 +178,11 @@ class BleManager(private val context: Context) {
             status: Int
         ) {
             if (status == BluetoothGatt.GATT_SUCCESS && descriptor?.uuid == CLIENT_CHARACTERISTIC_CONFIG_UUID) {
+                synchronized(sessionLock) {
+                    if (gatt == null || gatt !== bluetoothGatt ||
+                        _connectionState.value != BluetoothProfile.STATE_CONNECTED) return
+                    _configurationSession.value = session
+                }
                 Log.d("BleManager", "CCCD Subscription successful! Receiving telemetry now.")
             } else {
                 Log.e("BleManager", "CCCD Subscription failed with status $status")
@@ -180,8 +204,7 @@ class BleManager(private val context: Context) {
             value: ByteArray
         ) {
             if (characteristic.uuid == CHAR_TELEMETRY_UUID) {
-                val json = String(value, Charsets.UTF_8)
-                parseAndEmitTelemetry(json)
+                parseAndEmitTelemetry(gatt, value)
             }
         }
 
@@ -190,29 +213,40 @@ class BleManager(private val context: Context) {
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             if (characteristic.uuid == CHAR_TELEMETRY_UUID) {
                 val bytes = characteristic.value ?: ByteArray(0)
-                val json = String(bytes, Charsets.UTF_8)
-                parseAndEmitTelemetry(json)
+                parseAndEmitTelemetry(gatt, bytes)
             }
         }
     }
 
-    private fun parseAndEmitTelemetry(rawJson: String?) {
-        if (rawJson.isNullOrBlank()) return
+    private fun parseAndEmitTelemetry(gatt: BluetoothGatt, bytes: ByteArray) {
+        val position = synchronized(sessionLock) {
+            if (gatt !== bluetoothGatt || _connectionState.value != BluetoothProfile.STATE_CONNECTED) return
+            TelemetryPosition(session, ++sequence)
+        }
+        val rawJson = String(bytes, Charsets.UTF_8)
+        if (BuildConfig.DEBUG) {
+            Log.d("BleManager", "Telemetry notification: bytes=${bytes.size}, MTU=${negotiatedMtu.value}")
+        }
+        if (rawJson.isBlank()) return
         
         // Remove trailing null-terminators (\u0000) or weird characters sometimes appended by C++ over BLE
         val json = rawJson.trim().trimEnd('\u0000')
-        val timestamp = System.currentTimeMillis()
-        Log.d("BleManager", "[$timestamp] Raw telemetry received: '$json'")
+        if (BuildConfig.DEBUG) Log.d("BleManager", "Raw telemetry received: '$json'")
         
         try {
             val data = Gson().fromJson(json, Telemetry::class.java)
+            if (BuildConfig.DEBUG) Log.d("BleManager", "Telemetry deserialized: ${data != null}")
             if (data != null) {
-                _telemetry.tryEmit(data)
+                synchronized(sessionLock) {
+                    if (isCurrentSession(position) && position.sequence > publishedSequence) {
+                        _configurationSession.value = position.session
+                        publishedSequence = position.sequence
+                        _telemetry.tryEmit(ReceivedTelemetry(position, data))
+                    }
+                }
             }
         } catch (e: Exception) {
-            if (BuildConfig.DEBUG) {
-                Log.e("BleManager", "Error parsing telemetry JSON safely discarded: $json", e)
-            }
+            Log.e("BleManager", "Invalid or incomplete telemetry JSON discarded", e)
         }
     }
 
@@ -265,9 +299,19 @@ class BleManager(private val context: Context) {
     fun connectToDevice(device: BluetoothDevice) {
         try {
             stopScan()
-            _connectionState.value = BluetoothProfile.STATE_CONNECTING
+            synchronized(sessionLock) {
+                _configurationSession.value = null
+                _connectionState.value = BluetoothProfile.STATE_CONNECTING
+            }
             if (hasBlePermissions()) {
-                bluetoothGatt = device.connectGatt(context, false, gattCallback)
+                synchronized(sessionLock) {
+                    bluetoothGatt?.close()
+                    _telemetry.tryEmit(null)
+                    session++
+                    sequence = 0
+                    publishedSequence = 0
+                    bluetoothGatt = device.connectGatt(context, false, gattCallback)
+                }
             } else {
                 Log.w("BleManager", "Cannot connect: BLE permissions missing")
                 _connectionState.value = BluetoothProfile.STATE_DISCONNECTED
@@ -286,66 +330,58 @@ class BleManager(private val context: Context) {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    fun writeConfig(config: Config) {
-        bleScope.launch {
-            try {
-                val gatt = bluetoothGatt ?: return@launch
-                val service = gatt.getService(SERVICE_UUID) ?: return@launch
-                val charConfig = service.getCharacteristic(CHAR_CONFIG_UUID) ?: return@launch
-                
-                if (hasBlePermissions()) {
-                    val json = Gson().toJson(config)
-                    val bytes = json.toByteArray(Charsets.UTF_8)
-                    val writeType = determineWriteType(charConfig)
-                    Log.d("BleManager", "Writing config JSON to BLE (writeType=$writeType): $json")
-                    
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        gatt.writeCharacteristic(charConfig, bytes, writeType)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        charConfig.value = bytes
-                        @Suppress("DEPRECATION")
-                        charConfig.writeType = writeType
-                        @Suppress("DEPRECATION")
-                        gatt.writeCharacteristic(charConfig)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("BleManager", "Failed to write config", e)
-            }
-        }
+    internal fun writeConfig(expectedSession: Long, config: Config): Boolean = synchronized(sessionLock) {
+        if (_configurationSession.value != expectedSession ||
+            _connectionState.value != BluetoothProfile.STATE_CONNECTED) return false
+        val json = Gson().toJson(config)
+        val accepted = writeActuatorJson(bluetoothGatt, json)
+        if (BuildConfig.DEBUG) Log.d("BleManager", "Irrigation config GATT write initiated=$accepted: $json")
+        accepted
+    }
+
+    internal fun sendPumpCommand(turnOn: Boolean, observed: TelemetryPosition): Boolean = synchronized(sessionLock) {
+        if (!isCurrentSession(observed)) return false
+        val action = if (turnOn) "regar" else "detener"
+        writeActuatorJson(bluetoothGatt, Gson().toJson(mapOf("accion" to action)))
+    }
+
+    internal fun isCurrentSession(position: TelemetryPosition): Boolean = synchronized(sessionLock) {
+        position.session == session && bluetoothGatt != null &&
+            _connectionState.value == BluetoothProfile.STATE_CONNECTED
+    }
+
+    // GATT initiates the write without waiting for an acknowledgment.
+    // Capture the last received sequence under the same lock as the notification callback.
+    internal fun sendHumidifierCommand(
+        operation: HumidifierOperation,
+        observed: TelemetryPosition
+    ): TelemetryPosition? = synchronized(sessionLock) {
+        if (!isCurrentSession(observed) || observed.sequence != publishedSequence) return null
+        val position = TelemetryPosition(session, sequence)
+        position.takeIf { writeActuatorJson(bluetoothGatt, operation.json) }
     }
 
     @SuppressLint("MissingPermission")
-    fun sendWateringAction(action: String) {
-        bleScope.launch {
-            try {
-                val gatt = bluetoothGatt ?: return@launch
-                val service = gatt.getService(SERVICE_UUID) ?: return@launch
-                val charConfig = service.getCharacteristic(CHAR_CONFIG_UUID) ?: return@launch
-                
-                if (hasBlePermissions()) {
-                    val command = ActionCommand(accion = action)
-                    val json = Gson().toJson(command)
-                    val bytes = json.toByteArray(Charsets.UTF_8)
-                    val writeType = determineWriteType(charConfig)
-                    Log.d("BleManager", "Sending action JSON to BLE (writeType=$writeType): $json")
-                    
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        gatt.writeCharacteristic(charConfig, bytes, writeType)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        charConfig.value = bytes
-                        @Suppress("DEPRECATION")
-                        charConfig.writeType = writeType
-                        @Suppress("DEPRECATION")
-                        gatt.writeCharacteristic(charConfig)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("BleManager", "Failed to send watering action", e)
+    private fun writeActuatorJson(gatt: BluetoothGatt?, json: String): Boolean {
+        return try {
+            if (gatt == null || !hasBlePermissions()) return false
+            val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_CONFIG_UUID)
+                ?: return false
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            val type = determineWriteType(characteristic)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(characteristic, bytes, type) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                characteristic.value = bytes
+                @Suppress("DEPRECATION")
+                characteristic.writeType = type
+                @Suppress("DEPRECATION")
+                gatt.writeCharacteristic(characteristic)
             }
+        } catch (e: Exception) {
+            Log.e("BleManager", "Failed to send actuator command", e)
+            false
         }
     }
 
@@ -361,7 +397,7 @@ class BleManager(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun closeGatt() {
+    fun closeGatt() = synchronized(sessionLock) {
         try {
             if (hasBlePermissions()) {
                 bluetoothGatt?.close()
@@ -370,6 +406,8 @@ class BleManager(private val context: Context) {
             Log.e("BleManager", "Failed to close GATT", e)
         } finally {
             bluetoothGatt = null
+            _configurationSession.value = null
+            _telemetry.tryEmit(null)
             _connectionState.value = BluetoothProfile.STATE_DISCONNECTED
         }
     }
